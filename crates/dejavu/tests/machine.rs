@@ -1,0 +1,111 @@
+//! Con máquinas de verdad, sobre los programas de `dj-samples`. Las lanza `scripts/kvm-test.sh`.
+
+#![allow(clippy::unwrap_used)]
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const DEJAVU: &str = env!("CARGO_BIN_EXE_dejavu");
+
+fn dejavu(command: &str, options: &[&str], sample: &str) -> Output {
+    let samples = PathBuf::from(DEJAVU).with_file_name("dj-samples");
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../images");
+    Command::new(DEJAVU)
+        .arg(command)
+        .args(
+            ["--data", data, "--jobs", "4"]
+                .iter()
+                .filter(|_| command != "run"),
+        )
+        .args(["--data", data].iter().filter(|_| command == "run"))
+        .args(options)
+        .arg("--")
+        .arg(samples)
+        .arg(sample)
+        .output()
+        .unwrap()
+}
+
+fn text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn assert_repeats(sample: &str, seeds: &str) {
+    let output = dejavu("check", &["--seeds", seeds], sample);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}{errors}", text(&output));
+}
+
+/// La semilla que da la caza, comprobando que al repetirla falla igual.
+fn hunt(sample: &str, seeds: &str, failure: &str) -> String {
+    let output = dejavu("hunt", &["--seeds", seeds], sample);
+    let said = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("replayed, and it failed again step by step"),
+        "{said}"
+    );
+    let line = said.lines().find(|line| line.contains("makes it fail"));
+    let (seed, reason) = line.unwrap().split_once(" makes it fail: ").unwrap();
+    assert!(reason.starts_with(failure), "{said}");
+    seed.strip_prefix("seed ").unwrap().to_owned()
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn races_repeat() {
+    assert_repeats("bank", "100");
+    assert_repeats("lost-wakeup", "100");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn threads_that_spin_repeat() {
+    assert_repeats("spin", "40");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn clocks_random_numbers_sockets_and_killed_children_repeat() {
+    assert_repeats("everything", "40");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_seed_that_loses_money_always_loses_the_same() {
+    let seed = hunt("bank", "3000", "exited with code 1");
+    let runs = [0; 3].map(|_| dejavu("run", &["--seed", &seed], "bank"));
+    for run in &runs {
+        assert_eq!(run.status.code(), Some(1));
+        assert_eq!(run.stdout, runs[0].stdout);
+        assert_eq!(run.stderr, runs[0].stderr);
+    }
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn finds_a_deadlock() {
+    hunt("philosophers", "5000", "deadlock");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn finds_a_timeout_that_comes_too_early() {
+    hunt("early-timeout", "300", "exited with code 1");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn another_seed_is_another_past() {
+    let [one, other] = ["1", "2"].map(|seed| dejavu("run", &["--seed", seed], "everything"));
+    assert!(one.status.success() && other.status.success());
+    assert_ne!(one.stdout, other.stdout);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_program_that_never_ends_is_given_up() {
+    let output = dejavu("run", &["--max-steps", "2000"], "forever");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("seed 0"));
+}
