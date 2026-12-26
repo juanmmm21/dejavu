@@ -271,9 +271,19 @@ fn check(arguments: &CheckArgs) -> Result<u8, Error> {
     let jobs = arguments.range.jobs(&seeds);
     let lab = arguments.machine.lab(jobs)?;
     let differences = sweep(seeds, jobs, true, |seed| {
-        let (one, other) = (lab.run(seed, true)?, lab.run(seed, true)?);
-        warn(&one.report);
-        Ok((one.report.fingerprint != other.report.fingerprint).then(|| difference(&one, &other)))
+        let (one, other) = (lab.try_once(seed, true)?, lab.try_once(seed, true)?);
+        if one.report.fingerprint == other.report.fingerprint {
+            return Ok(None);
+        }
+        let difference = difference(&one, &other);
+        // Puede ser solo que la CPU contó mal en una de las dos.
+        match (lab.settle(seed, true, one), lab.settle(seed, true, other)) {
+            (Ok(one), Ok(other)) if one.report.fingerprint == other.report.fingerprint => Ok(None),
+            (Ok(_) | Err(LabError::Unsettled(_)), Ok(_) | Err(LabError::Unsettled(_))) => {
+                Ok(Some(difference))
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
     })?;
     for (seed, difference) in &differences.found {
         println!("seed {seed}: {difference}");

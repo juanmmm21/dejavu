@@ -1,7 +1,9 @@
 //! Qué ficheros necesita un programa para correr en una máquina vacía.
 
 use std::collections::BTreeSet;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -53,15 +55,37 @@ pub fn find(program: &str) -> Result<PathBuf> {
         .ok_or_else(|| PackError::NotFound(program.to_owned()))
 }
 
-/// El programa, sus bibliotecas y lo que se haya pedido aparte, con las carpetas ya recorridas.
+/// La usan muchos programas sin decirlo, para lanzar a otros.
+const SHELL: &str = "/bin/sh";
+
+/// El programa y lo que se haya pedido aparte, con las carpetas ya recorridas y las bibliotecas de todos.
 pub fn files(program: &Path, extra: &[PathBuf]) -> Result<BTreeSet<PathBuf>> {
     let mut found = BTreeSet::from([program.to_owned()]);
-    found.extend(libraries(program)?);
+    if Path::new(SHELL).exists() {
+        found.insert(PathBuf::from(SHELL));
+    }
     for path in extra {
         let path = file(path, std::path::absolute(path))?;
         walk(&path, &mut found)?;
     }
-    Ok(found)
+    let mut all = found.clone();
+    for path in &found {
+        if file(path, is_program(path))? {
+            all.extend(libraries(path)?);
+        }
+    }
+    Ok(all)
+}
+
+/// Un ELF que se pueda ejecutar.
+fn is_program(path: &Path) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    if file.metadata()?.permissions().mode() & 0o111 == 0 {
+        return Ok(false);
+    }
+    let mut start = Vec::new();
+    file.by_ref().take(4).read_to_end(&mut start)?;
+    Ok(start == b"\x7fELF")
 }
 
 fn walk(path: &Path, found: &mut BTreeSet<PathBuf>) -> Result<()> {

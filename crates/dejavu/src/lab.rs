@@ -145,8 +145,9 @@ impl Lab {
         };
 
         let limits = Limits {
-            // Cada clon puede llegar a escribir toda su memoria, y mitosis le suma lo que gasta su proceso.
-            memory: (plan.memory + (96 << 20)) * (plan.jobs as u64 + 1),
+            // mitosis guarda para cada clon lo que puede escribir él y lo que hace crecer a la congelada, más lo que
+            // gasta su proceso. Si en el ordenador no hay tanto libre, avisa aparte.
+            memory: (2 * plan.memory + (128 << 20)) * (plan.jobs as u64 + 1),
             room: plan.memory,
             cpus: plan.jobs as u32 + 1,
         };
