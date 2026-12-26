@@ -13,6 +13,10 @@ const ENTROPY: u64 = 3;
 const FIRST_RANK: u64 = 1 << 32;
 
 /// Lo que identifica a un futex.
+/// Lo más que se adelanta el reloj con hilos listos para correr. En un ordenador cargado un hilo puede quedarse sin
+/// CPU un rato así; un minuto no, y los fallos que salieran de ahí no serían de verdad.
+const LONGEST_STALL: Duration = Duration::from_millis(100);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FutexKey {
     /// Memoria de un solo proceso.
@@ -301,6 +305,7 @@ impl World {
             waits.min()
         };
         if let Some(moment) = deadline(self)
+            && moment.saturating_sub(self.clock.elapsed()) <= LONGEST_STALL
             && self.profile.wants_hurry(&mut self.schedule)
         {
             self.clock.advance_to(moment);
@@ -558,5 +563,22 @@ mod tests {
         let moves = [6; 40];
         let first = play(0, &moves);
         assert!((1..20).any(|seed| play(seed, &moves) != first));
+    }
+
+    #[test]
+    fn a_far_timeout_never_comes_before_its_time() {
+        for (wait, comes) in [(50, true), (60_000, false)] {
+            let hurried = (0..200).any(|seed| {
+                let mut world = World::new(seed);
+                let (sleeper, _busy) = (world.spawn(), world.spawn());
+                let until = Some(Duration::from_millis(wait));
+                world.wait(sleeper, Wait::Retry { until });
+                (0..200).any(|_| {
+                    world.next(false);
+                    world.clock().elapsed() >= Duration::from_millis(wait)
+                })
+            });
+            assert_eq!(hurried, comes, "{wait} ms");
+        }
     }
 }
