@@ -169,6 +169,12 @@ pub fn socket_timeout(pid: i32, fd: i32, sending: bool) -> io::Result<Option<Dur
     }
 }
 
+/// Lleva al disco todo lo que se haya escrito, y vuelve cuando ya está.
+pub fn flush_disks() {
+    // SAFETY: no recibe nada ni puede fallar.
+    unsafe { libc::sync() }
+}
+
 /// Pone en hora el reloj del kernel, que pasa a ser el de las fechas de los ficheros.
 pub fn set_kernel_clock(date: Duration) -> io::Result<()> {
     let date = libc::timespec {

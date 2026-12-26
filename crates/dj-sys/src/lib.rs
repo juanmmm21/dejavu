@@ -10,9 +10,9 @@ mod trace;
 pub use counter::Counter;
 pub use memory::{read_memory, read_u32, read_u64, write_memory};
 pub use process::{
-    bring_loopback_up, enter_root, forbid_cycle_counter, fork, make_mounts_private, mount,
-    prepare_to_be_traced, rejoin_own_processes, set_hostname, set_kernel_clock, socket_timeout,
-    take_priority, unshare,
+    bring_loopback_up, enter_root, flush_disks, forbid_cycle_counter, fork, make_mounts_private,
+    mount, prepare_to_be_traced, rejoin_own_processes, set_hostname, set_kernel_clock,
+    socket_timeout, take_priority, unshare,
 };
 pub use route::acknowledge_at_once;
 pub use signals::{Doorbell, IdleWatch, Ring};

@@ -1,7 +1,7 @@
 //! Una máquina congelada con el programa dentro, de la que sale un clon por ejecución.
 
 use crate::pack::{self, PackError};
-use dj_core::{Report, Settings};
+use dj_core::{FLUSH, Report, Settings};
 use mitosis::{Boot, Limits, Running, Supervisor};
 use mt_protocol::{Client, ClientError, Command, ExitStatus, Output};
 use mt_vm::Template;
@@ -44,8 +44,8 @@ pub enum LabError {
     Unsettled(u64),
     #[error("seed {seed}: the tracer failed: {reason}")]
     Tracer { seed: u64, reason: String },
-    #[error("cannot set the clock of the machine: {0}")]
-    Clock(String),
+    #[error("cannot prepare the machine: {0}")]
+    Preparation(String),
     #[error("one of the threads that try seeds failed")]
     Worker,
 }
@@ -183,6 +183,7 @@ impl Lab {
         // La carpeta de trabajo tiene que existir aunque no se copie nada en ella.
         let marker = format!("{ROOT}{}/.dejavu", settings.directory.trim_end_matches('/'));
         machine_client(&machine)?.write_file(marker.as_bytes(), None, io::empty())?;
+        flush(&machine)?;
         let template = machine.freeze()?;
         Ok(Self {
             supervisor,
@@ -285,8 +286,18 @@ fn machine_client(machine: &Running) -> Result<Client> {
 
 /// Lo que se copie después llevará la misma fecha en todas las máquinas.
 fn set_clock(machine: &Running) -> Result<()> {
+    prepare_with(machine, vec![TRACER.into()])
+}
+
+/// Si no, cada clon se pondría a escribir por su cuenta lo que se copió en la congelada, y con unas decenas de MB
+/// eso tarda más que el programa.
+fn flush(machine: &Running) -> Result<()> {
+    prepare_with(machine, vec![TRACER.into(), FLUSH.into()])
+}
+
+fn prepare_with(machine: &Running, arguments: Vec<Vec<u8>>) -> Result<()> {
     let command = Command {
-        arguments: vec![TRACER.into()],
+        arguments,
         ..Command::default()
     };
     let mut said = Vec::new();
@@ -298,7 +309,7 @@ fn set_clock(machine: &Running) -> Result<()> {
     if status == ExitStatus::Code(0) {
         return Ok(());
     }
-    Err(LabError::Clock(
+    Err(LabError::Preparation(
         String::from_utf8_lossy(&said).trim().to_owned(),
     ))
 }

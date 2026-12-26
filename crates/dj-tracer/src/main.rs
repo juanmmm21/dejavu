@@ -13,7 +13,7 @@ mod stage;
 mod status;
 mod tracer;
 
-use dj_core::{FileTimes, Settings, World};
+use dj_core::{FLUSH, FileTimes, Settings, World};
 use stage::Stage;
 use std::error::Error;
 use std::io::{self, Write};
@@ -35,6 +35,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     let Some(argument) = std::env::args().nth(1) else {
         return Ok(dj_sys::set_kernel_clock(FileTimes::BEFORE)?);
     };
+    if argument == FLUSH {
+        dj_sys::flush_disks();
+        return Ok(());
+    }
     let settings: Settings = serde_json::from_str(&argument)?;
     let mut world = World::new(settings.seed);
     let Stage {

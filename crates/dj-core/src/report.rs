@@ -55,6 +55,9 @@ pub struct Report {
     pub log: Vec<String>,
 }
 
+/// En vez de unos `Settings`, le pide al trazador que lleve al disco lo que se haya copiado.
+pub const FLUSH: &str = "flush";
+
 /// Lo que se le pide al trazador, en su primer argumento.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
