@@ -123,6 +123,17 @@ fn everything() -> ExitCode {
         Ok(text) => println!("files: {text}"),
         Err(error) => println!("files failed: {error}"),
     }
+    for file in [
+        "self/stat",
+        "uptime",
+        "meminfo",
+        "sys/kernel/random/boot_id",
+    ] {
+        match std::fs::read_to_string(format!("/proc/{file}")) {
+            Ok(text) => println!("{file}: {}", text.trim_end()),
+            Err(error) => println!("{file} failed: {error}"),
+        }
+    }
     let start = Instant::now();
     let order = Mutex::new(Vec::new());
     thread::scope(|scope| {

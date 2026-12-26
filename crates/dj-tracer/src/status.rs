@@ -24,6 +24,19 @@ fn parse_state(text: &[u8]) -> Option<u8> {
     text.get(end + 2).copied()
 }
 
+/// El número que tiene un hilo para el programa, que cuenta los suyos aparte. `None` si ya no existe.
+pub fn own_number(tid: i32) -> io::Result<Option<i32>> {
+    match std::fs::read_to_string(format!("/proc/{tid}/status")) {
+        Ok(text) => Ok(text
+            .lines()
+            .find_map(|line| line.strip_prefix("NSpid:"))
+            .and_then(|numbers| numbers.split_ascii_whitespace().last())
+            .and_then(|number| number.parse().ok())),
+        Err(error) if is_gone(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Signals {
     own: u64,

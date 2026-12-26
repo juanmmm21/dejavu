@@ -58,6 +58,8 @@ pub enum Plan {
     },
     Random,
     Yield,
+    /// Abre el fichero cuya ruta va en ese argumento.
+    Open(usize),
     Affinity,
     /// Contesta cero y no hace nada.
     Nothing,
@@ -138,6 +140,8 @@ pub fn plan(call: &Call) -> Plan {
         | libc::SYS_futex_waitv => Plan::Refuse,
         // Las tres que parten `futex` en llamadas sueltas.
         454..=456 => Plan::Refuse,
+        libc::SYS_open => Plan::Open(0),
+        libc::SYS_openat => Plan::Open(1),
         _ => Plan::Pass,
     }
 }

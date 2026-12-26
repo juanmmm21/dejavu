@@ -4,9 +4,10 @@ use crate::calls::{self, Call, Limit, Plan};
 use crate::instruction::Kind;
 use crate::memory_map::shared_key;
 use crate::ports::Ports;
+use crate::proc_files::{self, Owner};
 use crate::runner::{Event, Runner, SYSCALL_SIZE, next_instruction};
 use crate::stage::Gate;
-use crate::status::Signals;
+use crate::status::{self, Signals};
 use dj_core::{
     FileTimes, Fingerprint, FutexKey, MONOTONIC_START, Next, Outcome, REALTIME_START, Report,
     Settings, ThreadId, Wait, Wake, World,
@@ -27,6 +28,10 @@ const AT_RANDOM: u64 = 25;
 const MAX_RANDOM: u64 = 1 << 20;
 /// Lo que se espera a que el kernel haga algo por su cuenta antes de dar un bloqueo por bueno.
 const GRACE: Duration = Duration::from_millis(50);
+/// Dónde ve el programa la copia de un `stat`.
+const STAT_COPY: &str = "/dev/.dejavu-stat";
+const LONGEST_STAT_PATH: usize = 64;
+const PAGE: u64 = 4096;
 const MAX_LOG: usize = 200_000;
 
 #[derive(Debug, thiserror::Error)]
@@ -104,6 +109,8 @@ struct Process {
     threads: BTreeSet<ThreadId>,
     /// Quien le ha prestado la memoria.
     lender: Option<ThreadId>,
+    /// Cuándo nació, desde que empezó la ejecución.
+    born: Duration,
     /// Su primer hilo ha acabado antes que los demás.
     headless: bool,
 }
@@ -270,7 +277,9 @@ impl<'a> Tracer<'a> {
             clear_on_exit: 0,
         };
         self.threads.insert(id, thread);
+        let born = self.world.clock().elapsed();
         let process = self.processes.entry(process).or_insert_with(|| Process {
+            born,
             memory: 0,
             threads: BTreeSet::new(),
             lender: None,
@@ -449,6 +458,7 @@ impl<'a> Tracer<'a> {
                 self.world.changed();
                 Ok(turn)
             }
+            Plan::Open(argument) => self.open(id, &call, argument),
             Plan::PassQuietly => {
                 let tid = self.thread(id)?.tid;
                 let event = self.runner.go_awake(tid, Resume::ToSyscall, 0);
@@ -559,8 +569,7 @@ impl<'a> Tracer<'a> {
             Plan::Sysinfo => self.answer_with(id, &call, |this| {
                 let mut words = [0_u64; 14];
                 words[0] = this.world.clock().monotonic().as_secs();
-                // Memoria total y libre: cifras redondas, porque las de verdad cambian solas.
-                (words[4], words[5]) = (4 << 30, 2 << 30);
+                (words[4], words[5]) = (proc_files::MEMORY, proc_files::FREE_MEMORY);
                 let mut bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
                 // Unidad de las cifras de memoria, en bytes.
                 bytes[104..108].copy_from_slice(&1_u32.to_ne_bytes());
@@ -980,6 +989,95 @@ impl<'a> Tracer<'a> {
             }
         }
         Ok(())
+    }
+
+    /// El `stat` de un proceso lleva cosas medidas por el kernel. A quien lo abre se le da una copia sin ellas.
+    fn open(&mut self, id: ThreadId, call: &Call, argument: usize) -> Result<Turn> {
+        let copied = self
+            .copy_stat(id, call.argument(argument))
+            .doing("copying what a process says of itself")?;
+        if !copied {
+            let turn = self.pass(id, call, None)?;
+            self.world.changed();
+            return Ok(turn);
+        }
+        let tid = self.thread(id)?.tid;
+        let scratch = call.registers.rsp.wrapping_sub(SCRATCH);
+        self.write(id, scratch, format!("{STAT_COPY}\0").as_bytes())
+            .doing("borrowing some of the stack")?;
+        let mut registers = call.registers;
+        registers.rax = registers.orig_rax;
+        match argument {
+            0 => registers.rdi = scratch,
+            _ => registers.rsi = scratch,
+        }
+        dj_sys::set_registers(tid, &registers).doing("changing the file to open")?;
+        let event = self
+            .runner
+            .go_awake(tid, Resume::ToSyscall, 0)
+            .doing("passing a call")?;
+        if event != Event::Stopped(Stop::Syscall) {
+            return self.finish(id, call, event);
+        }
+        let result = dj_sys::registers(tid).doing("reading registers")?.rax as i64;
+        self.settle(id, call, result)
+    }
+
+    /// Si esa ruta es la de un `stat` que existe, deja la copia hecha.
+    fn copy_stat(&self, id: ThreadId, address: u64) -> io::Result<bool> {
+        let Some(&Thread { tid, process, .. }) = self.threads.get(&id) else {
+            return Ok(false);
+        };
+        let mut start = [0; 6];
+        // Una ruta que no se puede leer es cosa del kernel.
+        if dj_sys::read_memory(tid, address, &mut start).is_err() || &start != b"/proc/" {
+            return Ok(false);
+        }
+        let mut path = vec![0; ((PAGE - address % PAGE) as usize).min(LONGEST_STAT_PATH)];
+        dj_sys::read_memory(tid, address, &mut path)?;
+        let end = path.iter().position(|byte| *byte == 0);
+        let owner = end
+            .and_then(|end| std::str::from_utf8(&path[..end]).ok())
+            .and_then(proc_files::owner);
+        let Some(owner) = owner else {
+            return Ok(false);
+        };
+        let number = |tid| status::own_number(tid).map(Option::unwrap_or_default);
+        let (pid, thread) = match owner {
+            Owner::Caller => (number(process)?, None),
+            Owner::CallingThread => (number(process)?, Some(number(tid)?)),
+            Owner::Process(pid) => (pid, None),
+            Owner::Thread(pid, thread) => (pid, Some(thread)),
+        };
+        let proc = format!("{}/proc/{pid}", self.settings.root);
+        let file = match thread {
+            Some(thread) => format!("{proc}/task/{thread}/stat"),
+            None => format!("{proc}/stat"),
+        };
+        // Si no existe, que se lo diga el kernel.
+        let Ok(text) = std::fs::read(file) else {
+            return Ok(false);
+        };
+        let mut born = Duration::ZERO;
+        for (tid, process) in &self.processes {
+            if number(*tid)? == pid {
+                born = process.born;
+            }
+        }
+        let running = thread.map_or(pid == number(process)?, |it| {
+            number(tid).is_ok_and(|own| own == it)
+        });
+        let Some(text) = proc_files::without_measures(&text, born, running) else {
+            return Ok(false);
+        };
+        let copy = format!("{}{STAT_COPY}", self.settings.root);
+        // Un fichero nuevo cada vez: quien tenga abierto el anterior lo sigue leyendo igual.
+        match std::fs::remove_file(&copy) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        std::fs::write(copy, text)?;
+        Ok(true)
     }
 
     fn born(&mut self, parent: ThreadId, call: &Call, lending: bool) -> Result<()> {

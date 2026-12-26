@@ -7,6 +7,7 @@ mod calls;
 mod instruction;
 mod memory_map;
 mod ports;
+mod proc_files;
 mod runner;
 mod stage;
 mod status;

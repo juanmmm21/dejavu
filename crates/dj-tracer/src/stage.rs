@@ -1,5 +1,6 @@
 //! El sitio donde corre el programa: procesos, red, nombre y ficheros aparte, y siempre iguales.
 
+use crate::proc_files;
 use dj_core::{FileTimes, Settings, World};
 use dj_sys::Doorbell;
 use std::fs::{self, File, OpenOptions};
@@ -53,7 +54,7 @@ pub fn prepare(settings: &Settings, world: &mut World) -> io::Result<Stage> {
     // Junta trozos pequeños si el anterior sigue de camino, y eso también depende del momento.
     fs::write("/proc/sys/net/ipv4/tcp_autocorking", "0")?;
     furnish(root, world)?;
-    start_init(root)?;
+    start_init(root, settings.cpus)?;
 
     // Aparte de la raíz del programa, para que no lo encuentre.
     let output = OpenOptions::new()
@@ -106,10 +107,10 @@ fn furnish(root: &Path, world: &mut World) -> io::Result<()> {
 
 /// El primer proceso de un espacio de números es especial: no le llegan las señales que no espera y hereda a los
 /// huérfanos. Ese papel lo hace este, y no el programa.
-fn start_init(root: &Path) -> io::Result<()> {
+fn start_init(root: &Path, cpus: u32) -> io::Result<()> {
     let (mut ready, done) = io::pipe()?;
     dj_sys::fork(|| {
-        if dj_sys::mount(Path::new("proc"), &root.join("proc"), Some(c"proc")).is_err() {
+        if mount_proc(&root.join("proc"), cpus).is_err() {
             return 1;
         }
         let _ = (&done).write_all(b"1");
@@ -123,6 +124,18 @@ fn start_init(root: &Path) -> io::Result<()> {
     ready
         .read_exact(&mut [0])
         .map_err(|_| io::Error::other("mounting /proc for the program failed"))
+}
+
+fn mount_proc(proc: &Path, cpus: u32) -> io::Result<()> {
+    dj_sys::mount(Path::new("proc"), proc, Some(c"proc"))?;
+    let source = Path::new("/run/dejavu-proc");
+    fs::create_dir_all(source)?;
+    for (index, (name, text)) in proc_files::fixed(cpus).into_iter().enumerate() {
+        let file = source.join(index.to_string());
+        fs::write(&file, text)?;
+        dj_sys::mount(&file, &proc.join(name), None)?;
+    }
+    Ok(())
 }
 
 /// Solo vuelve si no se pudo.
