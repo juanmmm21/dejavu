@@ -1,0 +1,58 @@
+# ADR 0001: sobre mitosis, con un trazador dentro de la máquina
+
+Fecha: 2026-12-26 · Estado: aceptado
+
+## Contexto
+
+Misma semilla, misma ejecución: todo lo que un programa ve y puede cambiar de una vez a otra tiene que salir de la
+semilla. Hay tres sitios donde ponerse:
+
+1. **Dentro del programa**, con una biblioteca que cambie hilos, reloj y red por otros simulados. Es lo más rápido,
+   pero hay que escribir el programa para eso y no sirve con uno ya hecho.
+2. **En el hipervisor**, haciendo determinista la máquina entera, kernel incluido. No se escapa nada, pero hay que
+   dominar cada interrupción y cada reloj de Linux, y contar instrucciones desde fuera necesita permisos de root.
+3. **Entre el programa y su kernel**, con `ptrace`: se ve cada llamada al sistema y se decide qué hilo corre.
+
+## Decisión
+
+El camino 3, **dentro de una máquina de mitosis**. El programa no se toca ni se recompila.
+
+- La máquina tiene **una sola CPU** y el trazador deja correr **un hilo cada vez**. Quién va, y hasta dónde, lo dice
+  la semilla.
+- La máquina pone lo que `ptrace` solo no da: un sistema de ficheros idéntico en cada ejecución, un kernel propio con
+  lo que haga falta, y permiso para contar saltos sin ser root en el ordenador (ADR 0002).
+- Se prepara una vez, con el programa y sus bibliotecas ya dentro, y se congela. **Cada semilla corre en un clon**, así
+  que ninguna ve lo que dejó otra. mitosis se usa como dependencia, fijada a un commit; el kernel y el `init` se
+  compilan de ese mismo commit.
+- El programa vive en sus propios espacios de procesos, montajes, nombre y red: sus identificadores empiezan siempre
+  igual y la red es solo la interna.
+
+## De dónde sale cada cosa
+
+- **Hilos**: los `futex` se atienden en el trazador, sin llegar al kernel. A quién se despierta lo dice la semilla.
+- **Llamadas que esperan**: se hacen, y si el hilo se duerme se cortan, se rebobinan y se repiten cuando algo cambia.
+- **Hora**: un reloj virtual que empieza siempre el 1 de enero de 2026. Avanza con lo que se ejecuta y salta hasta la
+  próxima espera cuando nadie puede correr: dormir un minuto no cuesta nada. El kernel arranca sin vDSO, y leer el
+  contador de ciclos de la CPU se intercepta.
+- **Azar**: `getrandom`, `/dev/urandom` y los bytes que el kernel da a cada programa al nacer.
+- **Direcciones de memoria**: sin aleatorizar.
+- **Lo que aún no se sabe repetir se niega y se dice** (`timerfd`, `setitimer`, `io_uring` y otras), en vez de dejarlo
+  pasar en silencio.
+
+## Buscar
+
+- Unos fallos piden cambiar de hilo a cada paso y otros dejar que uno corra mucho rato. Cada semilla tiene **su propio
+  carácter**, llevado a un extremo, y la mitad corre por prioridades en vez de a cara o cruz.
+- Algunas semillas hacen vencer una espera con otros hilos aún por correr, como en un ordenador cargado. **Nunca
+  adelantan más de 100 ms**: sin tope, un aviso a los 60 s del propio lanzador de pruebas de Rust adelantaba el
+  reloj un minuto y hacía fallar una prueba que estaba bien.
+- Antes de dar una semilla se repite. Si no sale lo mismo paso a paso, se avisa.
+
+## Consecuencias
+
+- Solo se encuentran fallos de **orden, tiempo y azar**. Con un hilo cada vez, la memoria se ve siempre en orden: un
+  `Relaxed` que solo falla en otro procesador no aparecerá.
+- Un hilo que ya no puede avanzar porque todos esperan a otro es un bloqueo mutuo, y se detecta al momento.
+- Cada llamada al sistema cuesta varias paradas. Con muchos hilos y mucha cuenta es de 20 a 130 veces más lento que
+  fuera.
+- Solo Linux x86_64. Los programas externos que use el probado hay que pedirlos con `--with`; `/bin/sh` va siempre.
