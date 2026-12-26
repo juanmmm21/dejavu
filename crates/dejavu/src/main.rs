@@ -12,6 +12,7 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Fallo de dejavu y no del programa que se prueba, como hace Docker.
@@ -111,7 +112,8 @@ struct HuntArgs {
     /// Do not stop at the first failure: try every seed and count
     #[arg(long)]
     all: bool,
-    /// Start no more seeds after this many seconds; without --seeds, there is no other limit
+    /// Start no more seeds after this many seconds, and skip those that do not finish in time; without --seeds,
+    /// there is no other limit
     #[arg(long, value_name = "SECONDS")]
     limit: Option<u64>,
     #[command(flatten)]
@@ -247,11 +249,20 @@ fn look(arguments: &HuntArgs) -> Result<u8, Error> {
     let deadline = arguments
         .limit
         .and_then(|limit| Instant::now().checked_add(Duration::from_secs(limit)));
+    let first = seeds.start;
+    let unfinished = AtomicU64::new(0);
     let Sweep {
         tried,
         found: failures,
     } = sweep(seeds, jobs, arguments.all, deadline, |seed| {
-        let trial = lab.try_once(seed, false)?;
+        let trial = match lab.try_once(seed, false) {
+            // Con el tiempo contado, una semilla lenta no puede echar a perder las demás.
+            Err(LabError::TooSlow(_)) if deadline.is_some() => {
+                unfinished.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+            trial => trial?,
+        };
         if trial.report.outcome.is_success() {
             return Ok(None);
         }
@@ -263,7 +274,14 @@ fn look(arguments: &HuntArgs) -> Result<u8, Error> {
         "dejavu: {tried} seeds in {spent:.1} s ({:.0} per second)",
         tried as f64 / spent.max(0.001)
     );
+    let unfinished = unfinished.into_inner();
+    if unfinished > 0 {
+        eprintln!("dejavu: {unfinished} of them did not finish in time and say nothing");
+    }
     let Some((seed, first)) = failures.first() else {
+        if unfinished == tried && tried > 0 {
+            return Err(LabError::TooSlow(first).into());
+        }
         println!("no seed made it fail");
         return Ok(0);
     };

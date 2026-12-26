@@ -136,3 +136,12 @@ fn a_program_that_never_ends_is_given_up() {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("seed 0"));
 }
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_hunt_with_a_limit_ends_on_its_own() {
+    let start = std::time::Instant::now();
+    let output = dejavu("hunt", &["--limit", "2"], "everything");
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}
