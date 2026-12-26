@@ -1,0 +1,560 @@
+use crate::{Clock, Profile, Rng, Slice};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// Número de un hilo por orden de nacimiento. El del sistema no vale: no es cosa de la semilla.
+pub type ThreadId = u32;
+
+const SCHEDULE: u64 = 1;
+const TIME: u64 = 2;
+const ENTROPY: u64 = 3;
+/// Las prioridades de los hilos nuevos van de aquí para arriba; las de los degradados, de aquí para abajo.
+const FIRST_RANK: u64 = 1 << 32;
+
+/// Lo que identifica a un futex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FutexKey {
+    /// Memoria de un solo proceso.
+    Private { memory: u64, address: u64 },
+    /// Un fichero proyectado, que pueden ver varios.
+    Shared {
+        device: u64,
+        inode: u64,
+        offset: u64,
+    },
+}
+
+/// A qué espera un hilo. Los momentos se cuentan desde el principio de la ejecución.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    Futex {
+        key: FutexKey,
+        mask: u32,
+        until: Option<Duration>,
+    },
+    Sleep {
+        until: Duration,
+    },
+    /// Una llamada que no puede seguir: se reintenta cuando otro haya hecho algo que pudiera desatascarla.
+    Retry {
+        until: Option<Duration>,
+    },
+    /// A que un hijo suelte la memoria prestada (`vfork`).
+    Lender,
+}
+
+impl Wait {
+    fn until(self) -> Option<Duration> {
+        match self {
+            Self::Futex { until, .. } | Self::Retry { until } => until,
+            Self::Sleep { until } => Some(until),
+            Self::Lender => None,
+        }
+    }
+}
+
+/// Por qué vuelve a correr un hilo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// No estaba esperando.
+    None,
+    /// Llegó lo que esperaba, o toca volver a intentarlo.
+    Ready,
+    TimedOut,
+    Interrupted,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum State {
+    Runnable(Wake),
+    Waiting {
+        wait: Wait,
+        /// Orden de llegada, que es en el que despierta el kernel.
+        ticket: u64,
+        /// Cuántos cambios había visto al ponerse a esperar.
+        seen: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    Run(ThreadId, Wake),
+    /// Nadie puede seguir y ningún reloj lo va a arreglar.
+    Deadlock,
+}
+
+/// Quién puede correr, quién espera a qué y qué hora es.
+#[derive(Debug)]
+pub struct World {
+    threads: BTreeMap<ThreadId, State>,
+    current: Option<ThreadId>,
+    born: ThreadId,
+    clock: Clock,
+    profile: Profile,
+    schedule: Rng,
+    time: Rng,
+    entropy: Rng,
+    tickets: u64,
+    changes: u64,
+    cuts: u64,
+    calls: u64,
+    /// Prioridad de cada hilo, si esta semilla las usa. Gana la más alta.
+    ranks: BTreeMap<ThreadId, u64>,
+    /// La próxima prioridad más baja que todas.
+    lowest: u64,
+}
+
+impl World {
+    #[must_use]
+    pub fn new(seed: u64) -> Self {
+        let mut schedule = Rng::new(seed, SCHEDULE);
+        Self {
+            threads: BTreeMap::new(),
+            current: None,
+            born: 0,
+            clock: Clock::default(),
+            profile: Profile::draw(&mut schedule),
+            schedule,
+            time: Rng::new(seed, TIME),
+            entropy: Rng::new(seed, ENTROPY),
+            tickets: 0,
+            changes: 0,
+            cuts: 0,
+            calls: 0,
+            ranks: BTreeMap::new(),
+            lowest: FIRST_RANK,
+        }
+    }
+
+    pub fn spawn(&mut self) -> ThreadId {
+        let id = self.born;
+        self.born += 1;
+        self.threads.insert(id, State::Runnable(Wake::None));
+        if self.profile.uses_ranks() {
+            let rank = FIRST_RANK + self.schedule.below(FIRST_RANK);
+            self.ranks.insert(id, rank);
+        }
+        id
+    }
+
+    pub fn remove(&mut self, id: ThreadId) {
+        self.threads.remove(&id);
+        self.ranks.remove(&id);
+        if self.current == Some(id) {
+            self.current = None;
+        }
+    }
+
+    /// Hilos que ha habido.
+    #[must_use]
+    pub fn born(&self) -> ThreadId {
+        self.born
+    }
+
+    #[must_use]
+    pub fn clock(&self) -> Clock {
+        self.clock
+    }
+
+    /// Mirar la hora la mueve: quien espera dando vueltas a que pase el tiempo, sale.
+    pub fn read_clock(&mut self) -> Clock {
+        let step = 100 + self.time.below(2000);
+        self.clock.advance(Duration::from_nanos(step));
+        self.clock
+    }
+
+    pub fn fill_random(&mut self, buffer: &mut [u8]) {
+        self.entropy.fill(buffer);
+    }
+
+    /// Alguien ha hecho algo que quizá desatasque a los que esperan en una llamada.
+    pub fn changed(&mut self) {
+        self.changes += 1;
+    }
+
+    pub fn called_system(&mut self) {
+        self.calls += 1;
+    }
+
+    /// Le han quitado la CPU a un hilo tras `slice`.
+    pub fn cut(&mut self, slice: Slice) {
+        self.cuts += 1;
+        self.clock
+            .advance(Duration::from_nanos(slice.branches + slice.steps));
+    }
+
+    pub fn wait(&mut self, id: ThreadId, wait: Wait) {
+        self.tickets += 1;
+        let state = State::Waiting {
+            wait,
+            ticket: self.tickets,
+            seen: self.changes,
+        };
+        self.threads.insert(id, state);
+    }
+
+    fn wake(&mut self, id: ThreadId, wake: Wake) {
+        self.threads.insert(id, State::Runnable(wake));
+    }
+
+    /// Una señal que el hilo va a atender. Quien espera a un hijo de `vfork` no se entera hasta después.
+    pub fn interrupt(&mut self, id: ThreadId) {
+        if let Some(State::Waiting { wait, .. }) = self.threads.get(&id)
+            && *wait != Wait::Lender
+        {
+            self.wake(id, Wake::Interrupted);
+        }
+    }
+
+    /// Le devuelven la memoria que prestó.
+    pub fn repay(&mut self, id: ThreadId) {
+        if let Some(State::Waiting {
+            wait: Wait::Lender, ..
+        }) = self.threads.get(&id)
+        {
+            self.wake(id, Wake::Ready);
+        }
+    }
+
+    #[must_use]
+    pub fn is_waiting(&self, id: ThreadId) -> bool {
+        matches!(self.threads.get(&id), Some(State::Waiting { .. }))
+    }
+
+    /// Quien espera en `key` con algún bit de `mask`, por orden de llegada.
+    fn waiting_on(&self, key: FutexKey, mask: u32) -> Vec<ThreadId> {
+        let mut found: Vec<_> = self
+            .threads
+            .iter()
+            .filter_map(|(id, state)| match state {
+                State::Waiting {
+                    wait:
+                        Wait::Futex {
+                            key: other,
+                            mask: bits,
+                            ..
+                        },
+                    ticket,
+                    ..
+                } if *other == key && bits & mask != 0 => Some((*ticket, *id)),
+                _ => None,
+            })
+            .collect();
+        found.sort_unstable();
+        found.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Despierta como mucho a `count` y dice a cuántos.
+    pub fn wake_futex(&mut self, key: FutexKey, mask: u32, count: u32) -> u32 {
+        let mut woken = 0;
+        for id in self.waiting_on(key, mask).into_iter().take(count as usize) {
+            self.wake(id, Wake::Ready);
+            woken += 1;
+        }
+        woken
+    }
+
+    /// Pasa a esperar en `to` como mucho a `count` de los que esperan en `from`.
+    pub fn move_futex(&mut self, from: FutexKey, to: FutexKey, count: u32) -> u32 {
+        let mut moved = 0;
+        for id in self
+            .waiting_on(from, u32::MAX)
+            .into_iter()
+            .take(count as usize)
+        {
+            if let Some(State::Waiting {
+                wait: Wait::Futex { key, .. },
+                ..
+            }) = self.threads.get_mut(&id)
+            {
+                *key = to;
+                moved += 1;
+            }
+        }
+        moved
+    }
+
+    /// Lo que correrá el hilo elegido, o nada si puede ir sin límite porque nadie más podría aprovechar la CPU.
+    pub fn slice(&mut self) -> Option<Slice> {
+        let someone_else = self.threads.iter().any(|(id, state)| {
+            Some(*id) != self.current
+                && match state {
+                    State::Runnable(_) => true,
+                    State::Waiting { wait, seen, .. } => {
+                        wait.until().is_some() || is_worth_retrying(*wait, *seen, self.changes)
+                    }
+                }
+        });
+        someone_else.then(|| {
+            self.profile
+                .slice(&mut self.schedule, self.cuts, self.calls)
+        })
+    }
+
+    /// Elige a quién le toca. `yielding`: el que corría ha pedido ceder la CPU.
+    pub fn next(&mut self, yielding: bool) -> Next {
+        let deadline = |world: &Self| {
+            let waits = world.threads.values().filter_map(|state| match state {
+                State::Waiting { wait, .. } => wait.until(),
+                State::Runnable(_) => None,
+            });
+            waits.min()
+        };
+        if let Some(moment) = deadline(self)
+            && self.profile.wants_hurry(&mut self.schedule)
+        {
+            self.clock.advance_to(moment);
+        }
+        let mut ready = self.ready();
+        if ready.is_empty() {
+            let Some(moment) = deadline(self) else {
+                return Next::Deadlock;
+            };
+            self.clock.advance_to(moment);
+            ready = self.ready();
+        }
+        let chosen = if self.profile.uses_ranks() {
+            self.highest(&ready, yielding)
+        } else {
+            self.any(&ready, yielding)
+        };
+        let Some((id, wake)) = chosen else {
+            return Next::Deadlock;
+        };
+        self.current = Some(id);
+        self.threads.insert(id, State::Runnable(Wake::None));
+        Next::Run(id, wake)
+    }
+
+    /// El que ya corría, salvo que ceda o que toque cambiar a otro cualquiera.
+    fn any(&mut self, ready: &[(ThreadId, Wake)], yielding: bool) -> Option<(ThreadId, Wake)> {
+        let is_current = |(id, _): &&(ThreadId, Wake)| Some(*id) == self.current;
+        let current = ready.iter().find(is_current).copied();
+        if current.is_some() && !yielding && !self.profile.wants_switch(&mut self.schedule) {
+            return current;
+        }
+        let others: Vec<_> = ready
+            .iter()
+            .filter(|(id, _)| Some(*id) != self.current)
+            .collect();
+        let index = self.schedule.below(others.len() as u64) as usize;
+        others.get(index).map(|found| **found).or(current)
+    }
+
+    /// El de más prioridad. El que corría baja al último puesto si cede o si toca cambiar.
+    fn highest(&mut self, ready: &[(ThreadId, Wake)], yielding: bool) -> Option<(ThreadId, Wake)> {
+        if let Some(current) = self.current
+            && (yielding || self.profile.wants_switch(&mut self.schedule))
+        {
+            self.lowest -= 1;
+            self.ranks.insert(current, self.lowest);
+        }
+        ready
+            .iter()
+            .max_by_key(|(id, _)| self.ranks.get(id))
+            .copied()
+    }
+
+    fn ready(&self) -> Vec<(ThreadId, Wake)> {
+        let now = self.clock.elapsed();
+        let mut ready = Vec::new();
+        for (id, state) in &self.threads {
+            match state {
+                State::Runnable(wake) => ready.push((*id, *wake)),
+                State::Waiting { wait, seen, .. } => {
+                    if wait.until().is_some_and(|until| until <= now) {
+                        ready.push((*id, Wake::TimedOut));
+                    } else if is_worth_retrying(*wait, *seen, self.changes) {
+                        ready.push((*id, Wake::Ready));
+                    }
+                }
+            }
+        }
+        ready
+    }
+}
+
+fn is_worth_retrying(wait: Wait, seen: u64, changes: u64) -> bool {
+    matches!(wait, Wait::Retry { .. }) && seen < changes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const DOOR: FutexKey = FutexKey::Private {
+        memory: 1,
+        address: 0x1000,
+    };
+    const LOBBY: FutexKey = FutexKey::Private {
+        memory: 1,
+        address: 0x2000,
+    };
+
+    fn on(key: FutexKey, mask: u32) -> Wait {
+        Wait::Futex {
+            key,
+            mask,
+            until: None,
+        }
+    }
+
+    /// Un mundo donde todos los hilos menos el primero esperan en la puerta.
+    fn queue(seed: u64, waiting: u32) -> World {
+        let mut world = World::new(seed);
+        for _ in 0..=waiting {
+            world.spawn();
+        }
+        for id in 1..=waiting {
+            world.wait(id, on(DOOR, u32::MAX));
+        }
+        world
+    }
+
+    #[test]
+    fn wakes_in_order_of_arrival() {
+        let mut world = queue(1, 3);
+        assert_eq!(world.wake_futex(DOOR, u32::MAX, 2), 2);
+        assert!(!world.is_waiting(1) && !world.is_waiting(2));
+        assert!(world.is_waiting(3));
+        assert_eq!(world.wake_futex(DOOR, u32::MAX, 9), 1);
+    }
+
+    #[test]
+    fn respects_the_mask_and_the_key() {
+        let mut world = queue(1, 1);
+        world.wait(1, on(DOOR, 0b10));
+        assert_eq!(world.wake_futex(DOOR, 0b01, 1), 0);
+        assert_eq!(world.wake_futex(LOBBY, u32::MAX, 1), 0);
+        assert_eq!(world.wake_futex(DOOR, 0b11, 1), 1);
+    }
+
+    #[test]
+    fn moves_waiters_without_waking_them() {
+        let mut world = queue(1, 3);
+        assert_eq!(world.move_futex(DOOR, LOBBY, 2), 2);
+        assert_eq!(world.wake_futex(DOOR, u32::MAX, 9), 1);
+        assert_eq!(world.wake_futex(LOBBY, u32::MAX, 9), 2);
+    }
+
+    #[test]
+    fn everyone_waiting_is_a_deadlock() {
+        let mut world = queue(1, 2);
+        world.wait(0, Wait::Retry { until: None });
+        assert_eq!(world.next(false), Next::Deadlock);
+    }
+
+    #[test]
+    fn the_clock_jumps_when_everyone_sleeps() {
+        for seed in 0..50 {
+            let mut world = queue(seed, 1);
+            let hour = Duration::from_secs(3600);
+            world.wait(0, Wait::Sleep { until: hour });
+            assert_eq!(world.next(false), Next::Run(0, Wake::TimedOut));
+            assert_eq!(world.clock().elapsed(), hour);
+        }
+    }
+
+    #[test]
+    fn retries_only_after_something_changed() {
+        let mut world = World::new(1);
+        world.spawn();
+        world.changed();
+        world.wait(0, Wait::Retry { until: None });
+        assert_eq!(world.next(false), Next::Deadlock);
+        world.changed();
+        assert_eq!(world.next(false), Next::Run(0, Wake::Ready));
+    }
+
+    #[test]
+    fn a_lender_only_wakes_when_repaid() {
+        let mut world = World::new(1);
+        world.spawn();
+        world.wait(0, Wait::Lender);
+        world.changed();
+        world.interrupt(0);
+        assert_eq!(world.next(false), Next::Deadlock);
+        world.repay(0);
+        assert_eq!(world.next(false), Next::Run(0, Wake::Ready));
+    }
+
+    #[test]
+    fn alone_a_thread_is_never_cut() {
+        let mut world = queue(3, 2);
+        world.next(false);
+        assert_eq!(world.slice(), None);
+        world.wake_futex(DOOR, u32::MAX, 1);
+        assert!(world.slice().is_some());
+    }
+
+    /// Lo que decide un mundo ante la misma secuencia de sucesos.
+    fn play(seed: u64, moves: &[u8]) -> Vec<(Next, Option<Slice>, Duration)> {
+        let mut world = World::new(seed);
+        for _ in 0..4 {
+            world.spawn();
+        }
+        let mut seen = Vec::new();
+        for action in moves {
+            let next = world.next(action & 0x80 != 0);
+            let Next::Run(id, _) = next else {
+                seen.push((next, None, world.clock().elapsed()));
+                break;
+            };
+            let slice = world.slice();
+            seen.push((next, slice, world.clock().elapsed()));
+            let until = world.clock().elapsed() + Duration::from_micros(u64::from(*action));
+            match action % 8 {
+                0 => world.wait(id, on(DOOR, u32::MAX)),
+                1 => drop(world.wake_futex(DOOR, u32::MAX, 1)),
+                2 => world.wait(id, Wait::Sleep { until }),
+                3 => world.wait(id, Wait::Retry { until: Some(until) }),
+                4 => world.changed(),
+                5 => drop(world.read_clock()),
+                6 => slice.into_iter().for_each(|slice| world.cut(slice)),
+                _ => world.interrupt(u32::from(action / 8) % 4),
+            }
+        }
+        seen
+    }
+
+    proptest! {
+        #[test]
+        fn the_same_seed_decides_the_same(seed: u64, moves: Vec<u8>) {
+            prop_assert_eq!(play(seed, &moves), play(seed, &moves));
+        }
+
+        #[test]
+        fn time_never_goes_back(seed: u64, moves: Vec<u8>) {
+            let mut last = Duration::ZERO;
+            for (_, _, now) in play(seed, &moves) {
+                prop_assert!(now >= last);
+                last = now;
+            }
+        }
+    }
+
+    #[test]
+    fn nobody_starves() {
+        for seed in 0..100 {
+            let mut world = World::new(seed);
+            for _ in 0..4 {
+                world.spawn();
+            }
+            let mut turns = [0; 4];
+            for _ in 0..2000 {
+                if let Next::Run(id, _) = world.next(true) {
+                    turns[id as usize] += 1;
+                }
+            }
+            assert!(turns.iter().all(|turns| *turns > 300), "{seed}: {turns:?}");
+        }
+    }
+
+    #[test]
+    fn seeds_reach_different_orders() {
+        let moves = [6; 40];
+        let first = play(0, &moves);
+        assert!((1..20).any(|seed| play(seed, &moves) != first));
+    }
+}

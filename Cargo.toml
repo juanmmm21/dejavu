@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/dj-core", "crates/dj-sys", "crates/dj-tracer", "crates/dejavu", "crates/dj-samples"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+authors = ["juanmmm21"]
+repository = "https://github.com/juanmmm21/dejavu"
+publish = false
+
+[workspace.dependencies]
+dj-core = { path = "crates/dj-core" }
+dj-sys = { path = "crates/dj-sys" }
+# Fijado a un commit: `scripts/guest.sh` saca de aquí la misma versión del init y del kernel.
+mitosis = { git = "https://github.com/juanmmm21/mitosis", rev = "4983406e0cc67307228a125873c892bfbb6746d4" }
+mt-protocol = { git = "https://github.com/juanmmm21/mitosis", rev = "4983406e0cc67307228a125873c892bfbb6746d4" }
+mt-vm = { git = "https://github.com/juanmmm21/mitosis", rev = "4983406e0cc67307228a125873c892bfbb6746d4" }
+clap = { version = "4.6", features = ["derive", "env"] }
+libc = "0.2"
+proptest = "1.12"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+tempfile = "3.27"
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

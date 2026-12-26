@@ -1,0 +1,16 @@
+//! Todo lo que en una ejecución corriente decide el azar, sacado de una semilla. No toca el sistema: quien
+//! mueve los hilos de verdad es `dj-tracer`, que aquí solo pregunta a quién le toca.
+
+mod clock;
+mod fingerprint;
+mod profile;
+mod report;
+mod rng;
+mod world;
+
+pub use clock::{Clock, MONOTONIC_START, REALTIME_START};
+pub use fingerprint::Fingerprint;
+pub use profile::{Profile, Slice};
+pub use report::{Outcome, Report, Settings};
+pub use rng::Rng;
+pub use world::{FutexKey, Next, ThreadId, Wait, Wake, World};
