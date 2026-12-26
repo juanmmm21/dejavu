@@ -15,6 +15,8 @@ const FAR: u64 = 2048;
 const CAUTION: u64 = 4;
 /// Instrucciones que se miran para saber si un hilo da vueltas: esos bucles son cortos.
 const LOOP: usize = 64;
+/// Cada mirada tarda tantas veces más que la anterior: quien no esperaba al principio seguramente calcula.
+const RARER: u64 = 16;
 const PAGE: u64 = 4096;
 /// Lo que ocupa la instrucción `syscall`: retroceder eso es volver a hacer la llamada.
 pub const SYSCALL_SIZE: u64 = 2;
@@ -126,13 +128,14 @@ impl<'a> Runner<'a> {
         let mut doubtful = false;
         let mut signal = signal;
         let mut left = slice.branches;
-        if slice.patient && left > GLANCE {
-            left -= GLANCE;
-            let stop = self.advance(tid, counter, GLANCE, &mut signal, &mut doubtful)?;
+        let mut next = GLANCE;
+        // Mirar no cambia nada: si está trabajando, da igual que se le haya mirado un poco antes o después.
+        while slice.patient && left > next {
+            let stop = self.advance(tid, counter, next, &mut signal, &mut doubtful)?;
             if let Some(event) = stop {
                 return Ok(event);
             }
-            match self.look_for_pause(tid)? {
+            match self.look_for_a_wait(tid)? {
                 Glance::Spinning => {
                     self.doubtful += u64::from(doubtful);
                     return Ok(Event::Cut(Reason::Spinning));
@@ -140,6 +143,8 @@ impl<'a> Runner<'a> {
                 Glance::Working => {}
                 Glance::Stopped(event) => return Ok(event),
             }
+            left -= next;
+            next *= RARER;
         }
         let stop = self.advance(tid, counter, left, &mut signal, &mut doubtful)?;
         if let Some(event) = stop {
@@ -217,12 +222,17 @@ impl<'a> Runner<'a> {
         Ok((event != Event::Stopped(Stop::Signal(libc::SIGTRAP))).then_some(event))
     }
 
-    fn look_for_pause(&self, tid: i32) -> io::Result<Glance> {
+    /// Un hilo que espera sin soltar la CPU lo dice con `pause`, o vuelve al mismo sitio sin haber cambiado nada.
+    fn look_for_a_wait(&self, tid: i32) -> io::Result<Glance> {
+        let mut seen = Vec::with_capacity(LOOP);
         for _ in 0..LOOP {
-            let kind = next_instruction(tid)?;
-            if kind == Kind::Pause {
+            let registers = dj_sys::registers(tid)?;
+            let place = general(&registers);
+            let kind = instruction_at(tid, registers.rip);
+            if kind == Kind::Pause || seen.contains(&place) {
                 return Ok(Glance::Spinning);
             }
+            seen.push(place);
             if let Some(event) = self.step(tid, kind, 0)? {
                 return Ok(Glance::Stopped(event));
             }
@@ -283,8 +293,20 @@ impl<'a> Runner<'a> {
     }
 }
 
+/// Lo que tiene que repetirse para que un bucle no esté haciendo nada.
+fn general(registers: &libc::user_regs_struct) -> [u64; 18] {
+    let it = registers;
+    [
+        it.rip, it.eflags, it.rax, it.rbx, it.rcx, it.rdx, it.rsi, it.rdi, it.rbp, it.rsp, it.r8,
+        it.r9, it.r10, it.r11, it.r12, it.r13, it.r14, it.r15,
+    ]
+}
+
 pub fn next_instruction(tid: i32) -> io::Result<Kind> {
-    let address = dj_sys::registers(tid)?.rip;
+    Ok(instruction_at(tid, dj_sys::registers(tid)?.rip))
+}
+
+fn instruction_at(tid: i32, address: u64) -> Kind {
     let mut code = [0; LONGEST];
     // Puede estar al final de una página sin nada detrás.
     let here = ((PAGE - address % PAGE) as usize).min(LONGEST);
@@ -292,5 +314,5 @@ pub fn next_instruction(tid: i32) -> io::Result<Kind> {
         .map(|()| LONGEST)
         .or_else(|_| dj_sys::read_memory(tid, address, &mut code[..here]).map(|()| here));
     // Si no se puede leer, el programa tampoco podrá ejecutarla: que falle él.
-    Ok(read.map_or(Kind::Other, |length| instruction::kind(&code[..length])))
+    read.map_or(Kind::Other, |length| instruction::kind(&code[..length]))
 }

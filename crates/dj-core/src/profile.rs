@@ -24,8 +24,8 @@ pub struct Slice {
     pub branches: u64,
     /// Instrucciones sueltas después, para poder caer también entre dos saltos.
     pub steps: u64,
-    /// Si no se le quería cortar. Solo pierde la CPU antes de `branches` si a los [`GLANCE`] saltos se ve que está
-    /// esperando a otro sin soltarla.
+    /// Si no se le quería cortar. Solo pierde la CPU antes de `branches` si se ve que está esperando a otro
+    /// sin soltarla.
     pub patient: bool,
 }
 
@@ -36,18 +36,16 @@ pub enum Reason {
     Spinning,
 }
 
-/// Cuándo se mira si un hilo espera dando vueltas.
+/// Saltos tras los que se mira por primera vez si un hilo espera dando vueltas.
 pub const GLANCE: u64 = 1 << 16;
 
 /// Cortes que se dan de entrada, y cuántas llamadas al sistema pagan uno más. Pasados esos son cada vez más raros:
 /// cortar cuesta milisegundos, y un cálculo largo con varios hilos no acabaría nunca.
 const FREE_CUTS: u64 = 32;
 const CALLS_PER_CUT: u64 = 8;
-/// Lo que corre un hilo cuando no se le quiere cortar, por si espera a otro de una forma que no se reconoce. Cada
-/// pocas veces que llega al final se multiplica por cuatro: quien de verdad calcula acaba corriendo seguido. En los
-/// trozos largos es donde la CPU puede contar de más, pero si no acaban en corte da igual.
-const PATIENT: u64 = 1 << 27;
-const TRIES: u64 = 4;
+/// Lo que corre un hilo cuando no se le quiere cortar, por si espera a otro de una forma que no se reconoce. Es tanto
+/// porque en los trozos largos la CPU puede contar de más, y eso solo da igual si no acaban en corte.
+const PATIENT: u64 = 1 << 32;
 const SHORTEST: u64 = 3;
 
 /// Lo que ha gastado un programa hasta ahora.
@@ -55,8 +53,6 @@ const SHORTEST: u64 = 3;
 pub struct Spent {
     calls: u64,
     cuts: u64,
-    /// Veces que un hilo agotó un trozo de los de no cortar.
-    waits: u64,
 }
 
 impl Spent {
@@ -65,11 +61,7 @@ impl Spent {
     }
 
     pub fn cut(&mut self, slice: Slice, reason: Reason) {
-        match reason {
-            Reason::Spinning => {}
-            Reason::Spent if slice.patient => self.waits += 1,
-            Reason::Spent => self.cuts += 1,
-        }
+        self.cuts += u64::from(!slice.patient && reason == Reason::Spent);
     }
 }
 
@@ -101,7 +93,7 @@ impl Profile {
         let debt = spent.cuts / (FREE_CUTS + spent.calls / CALLS_PER_CUT);
         if !rng.one_in(self.preempt << debt.min(20)) {
             return Slice {
-                branches: PATIENT << (2 * (spent.waits / TRIES).min(10)),
+                branches: PATIENT,
                 steps: 0,
                 patient: true,
             };
