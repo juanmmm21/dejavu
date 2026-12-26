@@ -1350,7 +1350,7 @@ impl<'a> Tracer<'a> {
                 .doing("looking at signals")?
                 .is_doomed();
             // O ya lo sabe, y ha parado al borde de acabar.
-            let leaving = || dj_sys::wait(thread.tid, true).doing("looking for the dead");
+            let leaving = || dj_sys::wait(thread.tid, false).doing("looking for the dead");
             if doomed || matches!(leaving()?, Some(Status::Stopped(Stop::Exit))) {
                 return Ok(true);
             }

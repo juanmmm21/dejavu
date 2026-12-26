@@ -216,9 +216,12 @@ fn children_and_sockets() -> std::io::Result<String> {
     let mut quiet = UnansweredSocket::open()?;
     let waited = quiet.wait();
     let own = std::env::current_exe()?;
+    // Matar a uno no puede afectar al otro.
+    let mut survivor = Command::new(&own).arg("spin").spawn()?;
     let mut victim = Command::new(&own).arg("forever").spawn()?;
     victim.kill()?;
     let killed = victim.wait()?;
+    survivor.wait()?;
     let child = Command::new(own).arg("bank").output()?;
     Ok(format!(
         "{answers:?} ports {ports:?} {waited:?} {killed} {}",
