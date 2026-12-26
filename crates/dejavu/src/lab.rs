@@ -16,6 +16,8 @@ const TRACER: &str = "/dejavu/tracer";
 const ROOT: &str = "/dejavu/root";
 /// Lo que se espera a que una máquina que ha cortado diga por qué.
 const LAST_WORDS: Duration = Duration::from_secs(1);
+const CLOSING: Duration = Duration::from_millis(5);
+const CLOSING_TRIES: usize = 100;
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Lo que se deja sin contar antes de cada corte, de menos a más: se sube cuando la CPU se pasa de largo.
 const MARGINS: [u64; 4] = [64, 192, 1024, 6144];
@@ -165,7 +167,16 @@ impl Lab {
             verbose: false,
         })?;
         copy(&machine, &parts.tracer, TRACER)?;
-        set_clock(&machine)?;
+        // La máquina contesta que ha copiado un fichero un instante antes de cerrarlo, y hasta entonces no se ejecuta.
+        let mut result = set_clock(&machine);
+        for _ in 0..CLOSING_TRIES {
+            if !matches!(result, Err(LabError::Client(ClientError::Refused(_)))) {
+                break;
+            }
+            std::thread::sleep(CLOSING);
+            result = set_clock(&machine);
+        }
+        result?;
         for path in &files {
             copy(&machine, path, &format!("{ROOT}{}", pack::text(path)?))?;
         }
