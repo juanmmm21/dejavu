@@ -2,13 +2,18 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const DEJAVU: &str = env!("CARGO_BIN_EXE_dejavu");
 
 fn dejavu(command: &str, options: &[&str], sample: &str) -> Output {
     let samples = PathBuf::from(DEJAVU).with_file_name("dj-samples");
+    dejavu_with(command, options, &[samples.as_os_str(), sample.as_ref()])
+}
+
+fn dejavu_with(command: &str, options: &[&str], program: &[&OsStr]) -> Output {
     let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../images");
     Command::new(DEJAVU)
         .arg(command)
@@ -20,8 +25,7 @@ fn dejavu(command: &str, options: &[&str], sample: &str) -> Output {
         .args(["--data", data].iter().filter(|_| command == "run"))
         .args(options)
         .arg("--")
-        .arg(samples)
-        .arg(sample)
+        .args(program)
         .output()
         .unwrap()
 }
@@ -144,4 +148,49 @@ fn a_hunt_with_a_limit_ends_on_its_own() {
     let output = dejavu("hunt", &["--limit", "2"], "everything");
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}
+
+/// Congelada en cada uno de esos pasos, el programa acaba como si no se hubiera parado.
+fn assert_goes_on(program: &[&OsStr], steps: &[u32]) {
+    for step in steps {
+        let at = step.to_string();
+        let output = dejavu_with("check", &["--seeds", "4", "--at", &at], program);
+        let said = text(&output);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "step {step}: {said}{errors}");
+        assert!(!said.contains("ended before"), "step {step}: {said}");
+    }
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_frozen_run_goes_on_as_if_it_had_not_stopped() {
+    let samples = PathBuf::from(DEJAVU).with_file_name("dj-samples");
+    let sample = |name: &'static str| [samples.as_os_str(), name.as_ref()];
+    assert_goes_on(&sample("everything"), &[0, 1, 300, 700, 1300]);
+    assert_goes_on(&sample("bank"), &[100, 200]);
+    assert_goes_on(&sample("grind"), &[70]);
+}
+
+/// Cada clon se pone en hora al nacer, y esa hora no puede acabar en las fechas de los ficheros. Con una llamada al
+/// sistema de por medio no se notaría, así que escribe sin hacer ninguna.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn files_written_through_memory_keep_the_clock_of_the_program() {
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mapped.c");
+    let program = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mapped");
+    let built = Command::new("cc")
+        .arg("-o")
+        .args([program.as_path(), Path::new(source)])
+        .status();
+    assert!(built.unwrap().success());
+    assert_goes_on(&[program.as_os_str()], &[100, 120, 140]);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_run_that_ends_before_the_step_is_said() {
+    let output = dejavu("check", &["--at", "100000"], "bank");
+    assert!(output.status.success());
+    assert!(text(&output).contains("1 of them ended before that step"));
 }
