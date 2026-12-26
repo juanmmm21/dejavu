@@ -20,5 +20,6 @@ for part in vmlinux init tracer disk.ext4; do
     place "images/$part" "$data/$part"
 done
 place target/release/dejavu "$bin/dejavu"
+place scripts/patrol.sh "$bin/dejavu-patrol"
 "$bin/dejavu" run --data "$data" -- true
 echo "installed $("$bin/dejavu" --version)"
