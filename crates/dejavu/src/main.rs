@@ -12,7 +12,7 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Fallo de dejavu y no del programa que se prueba, como hace Docker.
 const OWN_FAILURE: u8 = 125;
@@ -111,6 +111,9 @@ struct HuntArgs {
     /// Do not stop at the first failure: try every seed and count
     #[arg(long)]
     all: bool,
+    /// Start no more seeds after this many seconds; without --seeds, there is no other limit
+    #[arg(long, value_name = "SECONDS")]
+    limit: Option<u64>,
     #[command(flatten)]
     machine: MachineArgs,
 }
@@ -179,7 +182,7 @@ impl MachineArgs {
             jobs,
             cpus: self.cpus,
             max_steps: self.max_steps,
-            timeout: std::time::Duration::from_secs(self.timeout),
+            timeout: Duration::from_secs(self.timeout),
             files: &self.files,
             environment: &self.environment,
             program: &self.program,
@@ -235,14 +238,19 @@ fn run(arguments: &RunArgs) -> Result<u8, Error> {
 
 fn look(arguments: &HuntArgs) -> Result<u8, Error> {
     let start = Instant::now();
-    let seeds = arguments.range.seeds(1000);
+    let seeds = arguments
+        .range
+        .seeds(arguments.limit.map_or(1000, |_| u64::MAX));
     let jobs = arguments.range.jobs(&seeds);
     let lab = arguments.machine.lab(jobs)?;
     let ready = start.elapsed();
+    let deadline = arguments
+        .limit
+        .and_then(|limit| Instant::now().checked_add(Duration::from_secs(limit)));
     let Sweep {
         tried,
         found: failures,
-    } = sweep(seeds, jobs, arguments.all, |seed| {
+    } = sweep(seeds, jobs, arguments.all, deadline, |seed| {
         let trial = lab.try_once(seed, false)?;
         if trial.report.outcome.is_success() {
             return Ok(None);
@@ -282,7 +290,7 @@ fn check(arguments: &CheckArgs) -> Result<u8, Error> {
     let seeds = arguments.range.seeds(1);
     let jobs = arguments.range.jobs(&seeds);
     let lab = arguments.machine.lab(jobs)?;
-    let differences = sweep(seeds, jobs, true, |seed| {
+    let differences = sweep(seeds, jobs, true, None, |seed| {
         let (one, other) = (lab.try_once(seed, true)?, lab.try_once(seed, true)?);
         if one.report.fingerprint == other.report.fingerprint {
             return Ok(None);
