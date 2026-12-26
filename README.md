@@ -1,0 +1,109 @@
+# dejavu
+
+**Runs a Linux program so that everything chance decides in it comes from a seed: which thread runs, what time it is and every random number. It hunts for the seed that breaks your tests, and from then on they break the same way every time.**
+
+Some bugs show up once in a thousand runs and vanish when you look for them. dejavu does not need the program to be changed or recompiled.
+
+```console
+$ dejavu hunt --seeds 5000 -- ./bank
+dejavu: 36 seeds in 0.4 s (84 per second)
+balance: 20, expected 40
+seed 6 makes it fail: exited with code 1
+replayed, and it failed again step by step
+
+$ dejavu run --seed 6 -- ./bank
+balance: 20, expected 40
+dejavu: seed 6: exited with code 1 (262 steps, 3 threads, fingerprint f8bbb4f94b6f25a9)
+```
+
+`bank` is one of the samples in this repository: two threads deposit money without a lock. Run normally on the same computer, it failed 3 times in 5,000, and never when asked to. With seed 6 it always does.
+
+---
+
+## What it does
+
+- **`dejavu hunt`** tries seeds, several machines at a time, until one makes the program fail: a bad exit code, a signal, a deadlock or a run that never ends. Before giving you a seed, it replays it.
+- **`dejavu run --seed N`** repeats that run. With `--log`, it prints every system call, thread switch and signal, in order.
+- **`dejavu check`** runs each seed twice and compares every step. If they differ, it says where.
+
+It works with ordinary binaries, such as the test executables that `cargo test --no-run` leaves behind. The program and its libraries are copied into the machine; anything else it needs, like data files or other programs, is added with `--with PATH`.
+
+## How it works
+
+1. **One frozen machine, one clone per seed.** [mitosis](https://github.com/juanmmm21/mitosis) boots a small Linux machine, the program is copied into it and the machine is frozen. Each seed runs in a clone that is ready in about 4 ms, so no run sees what another left behind.
+2. **One thread at a time.** Inside the machine, a tracer follows the program with `ptrace` and lets a single thread run. The seed decides which one goes next. Locks are handled by the tracer itself, so the seed also decides who gets them.
+3. **Cuts in the middle of a computation.** Races often happen between two plain instructions. The tracer counts conditional branches with the processor's own counter, stops shortly before the chosen point and walks the rest one instruction at a time, so a thread always loses the CPU at exactly the same place.
+4. **A clock that belongs to the seed.** Time moves with the work done and jumps ahead when every thread is asleep: a one-minute sleep costs nothing. Some seeds make a timeout expire early, but never by more than a loaded computer could.
+5. **Seeds with character.** Some switch threads at every chance and others let one run for a long time; half of them use priorities. Different bugs need different schedules.
+
+## Measured
+
+On a Ryzen 7 7700X with Linux 7.0 and 16 machines at a time, December 2026:
+
+| Sample | Bug | Seeds that hit it |
+| :--- | :--- | ---: |
+| `bank` | Read and write without a lock | 21 of 5,000 |
+| `lost-wakeup` | A notification sent before anyone waits for it | 4 of 5,000 |
+| `philosophers` | Two locks taken in opposite order | 2 of 1,000 |
+
+These small programs run at 200 to 270 seeds per second. Programs with many threads and heavy computation are much slower: between 20 and 130 times slower than outside in the ones measured.
+
+## Limits
+
+- It finds bugs of **order, time and randomness**. Threads never run truly at the same time, so a bug that only exists because two processors see memory in a different order will not appear.
+- Some system calls are refused, and dejavu says which: `timerfd_create`, `setitimer`, `timer_create`, `io_uring` and a few more.
+- The network inside is only the loopback.
+- Very long computations full of atomic instructions may not repeat, because Ryzen processors sometimes count too many branches. dejavu detects when that could have happened and repeats the run; `check` tells you if a program is affected.
+- Seeds are only good for the same version of dejavu, of the program and of its libraries.
+
+---
+
+## Getting started
+
+You need:
+
+- An x86_64 Linux computer with read and write access to `/dev/kvm`, and a processor whose branch counter works inside virtual machines. It has only been tested on AMD.
+- A systemd user session.
+- Rust 1.95 or newer, git, `mkfs.ext4` and Docker, which is only used to build the kernel.
+
+```bash
+git clone https://github.com/juanmmm21/dejavu.git && cd dejavu
+rustup target add x86_64-unknown-linux-musl
+scripts/install.sh
+```
+
+The first time it builds the kernel. It installs the program in `~/.local/bin` and its files in `~/.local/share/dejavu`, without root.
+
+To hunt in the tests of a Rust project:
+
+```bash
+cargo test --no-run                      # prints the path of each test executable
+dejavu check --seeds 5 -- target/debug/deps/my_tests-0123456789abcdef
+dejavu hunt --seeds 5000 -- target/debug/deps/my_tests-0123456789abcdef
+```
+
+Useful options: `--with PATH` copies a file or directory, `-e NAME=value` sets a variable, `--cpus` changes how many processors the program believes it has, `--memory` sets the memory of each machine and `--jobs` how many run at once.
+
+`hunt` exits with 0 if no seed failed, 1 if it found one and 125 if dejavu itself could not do its work.
+
+## Repository layout
+
+| Path | What it holds |
+| :--- | :--- |
+| `crates/dj-core` | What the seed decides: turns, clock, random numbers and fingerprint |
+| `crates/dj-sys` | `ptrace`, counters and process memory; the only crate with `unsafe` |
+| `crates/dj-tracer` | The tracer that runs inside the machine |
+| `crates/dejavu` | The command line and the machines |
+| `crates/dj-samples` | Small programs with bugs on purpose |
+| `docs/decisions` | Why it is built this way (in Spanish) |
+
+## Tests
+
+```bash
+cargo test --workspace     # without machines
+scripts/kvm-test.sh        # hunts and replays the samples on real machines
+```
+
+## License
+
+[MIT](LICENSE)
