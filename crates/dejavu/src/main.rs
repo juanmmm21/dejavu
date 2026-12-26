@@ -117,6 +117,9 @@ struct HuntArgs {
 
 #[derive(Args)]
 struct CheckArgs {
+    /// If two runs differ, show this many of the steps they shared before
+    #[arg(long, default_value_t = 0)]
+    context: usize,
     #[command(flatten)]
     range: SeedArgs,
     #[command(flatten)]
@@ -275,7 +278,7 @@ fn check(arguments: &CheckArgs) -> Result<u8, Error> {
         if one.report.fingerprint == other.report.fingerprint {
             return Ok(None);
         }
-        let difference = difference(&one, &other);
+        let difference = difference(&one, &other, arguments.context);
         // Puede ser solo que la CPU contó mal en una de las dos.
         match (lab.settle(seed, true, one), lab.settle(seed, true, other)) {
             (Ok(one), Ok(other)) if one.report.fingerprint == other.report.fingerprint => Ok(None),
@@ -301,11 +304,14 @@ fn check(arguments: &CheckArgs) -> Result<u8, Error> {
 }
 
 /// Dónde se separan dos ejecuciones que tenían que ser iguales.
-fn difference(one: &Trial, other: &Trial) -> String {
+fn difference(one: &Trial, other: &Trial, context: usize) -> String {
+    let report = &one.report;
     let logs = one.report.log.iter().zip(&other.report.log);
     match logs.enumerate().find(|(_, (one, other))| one != other) {
         Some((step, (one, other))) => {
-            format!("the runs part at step {step}:\n  {one}\n  {other}")
+            let shared = &report.log[step.saturating_sub(context)..step];
+            let shared: String = shared.iter().map(|line| format!("    {line}\n")).collect();
+            format!("the runs part at step {step}:\n{shared}  {one}\n  {other}")
         }
         None if one.output != other.output => "same steps, different output".to_owned(),
         None if one.report.log.len() != other.report.log.len() => {
