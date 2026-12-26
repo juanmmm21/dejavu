@@ -49,7 +49,7 @@ On a Ryzen 7 7700X with Linux 7.0 and 16 machines at a time, December 2026:
 
 These small programs run at 260 to 290 seeds per second. Larger ones are slower than outside: around 20 to 30 times in most of the test suites measured, and up to 180 in the worst.
 
-On a real project, it found a test that failed now and then: one thread released a file lock while another was launching a process, and the child still held a copy of it. 2 of 700 seeds hit it, and the log of the failing run shows it step by step.
+In the tests of two real projects it has found four bugs so far: a file lock that stayed held because a process being launched at that moment inherited it, a command that removes every lock and missed one that was being renewed, a change that did not always reach the other side of a synchronization, and a test that depended on the date of `/tmp`. Knowing where to look, three of them were then seen without dejavu too. The log of the failing run shows each one step by step.
 
 ## Limits
 
@@ -87,7 +87,24 @@ dejavu hunt --seeds 5000 -- target/debug/deps/my_tests-0123456789abcdef
 
 Useful options: `--with PATH` copies a file or directory, `-e NAME=value` sets a variable, `--cpus` changes how many processors the program believes it has, `--memory` sets the memory of each machine and `--jobs` how many run at once.
 
+To go on hunting for a while, `--limit SECONDS` tries as many seeds as fit in that time and skips the ones that are too slow.
+
 `hunt` exits with 0 if no seed failed, 1 if it found one and 125 if dejavu itself could not do its work.
+
+### Patrols
+
+`scripts/install.sh` also installs `dejavu-patrol`, which goes through all the tests of a Rust project for a few minutes. It needs `jq`.
+
+```console
+$ dejavu-patrol ~/projects/notes 10
+patrol of notes (54d11ff): 11 test programs, 10 min
+ok       store.lib.store: 57 seeds from 162
+FAILED   notes.lib.notes with seed 122
+...
+repeat it with: dejavu run --seed 122 ...
+```
+
+It builds the tests in its own directory and remembers the last seed of each one, so every patrol tries new ones. A test that fails with every seed is not reported as a bug, because the machine probably lacks something it needs. It exits with 1 only for failures that repeat, which makes it easy to run from a timer.
 
 ## Repository layout
 
