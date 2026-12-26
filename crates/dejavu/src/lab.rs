@@ -42,6 +42,8 @@ pub enum LabError {
     Unsettled(u64),
     #[error("seed {seed}: the tracer failed: {reason}")]
     Tracer { seed: u64, reason: String },
+    #[error("cannot set the clock of the machine: {0}")]
+    Clock(String),
     #[error("one of the threads that try seeds failed")]
     Worker,
 }
@@ -163,6 +165,7 @@ impl Lab {
             verbose: false,
         })?;
         copy(&machine, &parts.tracer, TRACER)?;
+        set_clock(&machine)?;
         for path in &files {
             copy(&machine, path, &format!("{ROOT}{}", pack::text(path)?))?;
         }
@@ -267,6 +270,26 @@ impl Lab {
 
 fn machine_client(machine: &Running) -> Result<Client> {
     Ok(Client::new(machine.connect()?))
+}
+
+/// Lo que se copie después llevará la misma fecha en todas las máquinas.
+fn set_clock(machine: &Running) -> Result<()> {
+    let command = Command {
+        arguments: vec![TRACER.into()],
+        ..Command::default()
+    };
+    let mut said = Vec::new();
+    let status = machine_client(machine)?.run(command, None, |chunk| {
+        let (Output::Stdout(part) | Output::Stderr(part)) = chunk;
+        said.extend_from_slice(part);
+        Ok(())
+    })?;
+    if status == ExitStatus::Code(0) {
+        return Ok(());
+    }
+    Err(LabError::Clock(
+        String::from_utf8_lossy(&said).trim().to_owned(),
+    ))
 }
 
 fn copy(machine: &Running, from: &Path, to: &str) -> Result<()> {

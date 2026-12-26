@@ -142,6 +142,19 @@ pub fn plan(call: &Call) -> Plan {
     }
 }
 
+/// Dónde deja la llamada las fechas de un fichero: la dirección de cada una, y cuántos bytes ocupan los nanosegundos.
+pub fn dates(call: &Call) -> ([u64; 4], usize) {
+    let (place, offsets, size) = match call.number() {
+        // `struct stat`, sin fecha de creación: la última se repite.
+        libc::SYS_stat | libc::SYS_lstat | libc::SYS_fstat => (1, [72, 88, 104, 104], 8),
+        libc::SYS_newfstatat => (2, [72, 88, 104, 104], 8),
+        libc::SYS_statx => (4, [0x40, 0x50, 0x60, 0x70], 4),
+        _ => return ([0; 4], 0),
+    };
+    let start = call.argument(place);
+    (offsets.map(|offset| start.wrapping_add(offset)), size)
+}
+
 /// Si la llamada obedece a un tope puesto en el socket con `setsockopt`, que siempre va en el primer argumento, y
 /// si es el de enviar.
 pub fn socket_of(call: &Call) -> Option<bool> {

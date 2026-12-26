@@ -2,6 +2,7 @@
 //! mueve los hilos de verdad es `dj-tracer`, que aquí solo pregunta a quién le toca.
 
 mod clock;
+mod file_times;
 mod fingerprint;
 mod profile;
 mod report;
@@ -9,6 +10,7 @@ mod rng;
 mod world;
 
 pub use clock::{Clock, MONOTONIC_START, REALTIME_START};
+pub use file_times::FileTimes;
 pub use fingerprint::Fingerprint;
 pub use profile::{GLANCE, Reason, Slice};
 pub use report::{Outcome, Report, Settings};

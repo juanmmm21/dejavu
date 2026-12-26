@@ -7,8 +7,8 @@ use crate::runner::{Event, Runner, SYSCALL_SIZE, next_instruction};
 use crate::stage::Gate;
 use crate::status::Signals;
 use dj_core::{
-    Fingerprint, FutexKey, MONOTONIC_START, Next, Outcome, REALTIME_START, Report, Settings,
-    ThreadId, Wait, Wake, World,
+    FileTimes, Fingerprint, FutexKey, MONOTONIC_START, Next, Outcome, REALTIME_START, Report,
+    Settings, ThreadId, Wait, Wake, World,
 };
 use dj_sys::{Counter, Doorbell, Resume, Status, Stop, SyscallStop};
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,6 +124,7 @@ pub struct Tracer<'a> {
     main: i32,
     memories: u64,
     fingerprint: Fingerprint,
+    file_times: FileTimes,
     steps: u64,
     cuts: u64,
     refused: BTreeSet<String>,
@@ -154,6 +155,7 @@ impl<'a> Tracer<'a> {
             main,
             memories: 0,
             fingerprint: Fingerprint::default(),
+            file_times: FileTimes::default(),
             steps: 0,
             cuts: 0,
             refused: BTreeSet::new(),
@@ -323,7 +325,10 @@ impl<'a> Tracer<'a> {
                 let registers = dj_sys::registers(tid).doing("reading registers")?;
                 let place = [registers.rip, registers.rsp, registers.rax];
                 self.note(id, &place, || {
-                    format!("cut at {:#x}, rax = {:#x}", registers.rip, registers.rax)
+                    format!(
+                        "cut at {:#x}, {reason:?} after {slice:?}, rax = {:#x}",
+                        registers.rip, registers.rax
+                    )
                 });
                 self.put(id, Position::Program { signal: 0 })?;
                 // Cortarlo para devolverle la CPU no serviría de nada.
@@ -722,6 +727,10 @@ impl<'a> Tracer<'a> {
         expiry: Option<(Duration, bool)>,
     ) -> Result<Turn> {
         let Thread { tid, process, .. } = *self.thread(id)?;
+        let now = self.world.clock().realtime();
+        if let Some(date) = self.file_times.open(now) {
+            dj_sys::set_kernel_clock(date).doing("dating files")?;
+        }
         let mut event = self
             .runner
             .go(tid, Resume::ToSyscall, 0)
@@ -924,6 +933,10 @@ impl<'a> Tracer<'a> {
                         // Ha llegado una señal: el kernel iba a repetirla él, pero así se ve venir.
                         return self.rewind(id, call, None, -i64::from(libc::EAGAIN));
                     }
+                    if result == 0 {
+                        self.replace_dates(tid, call)
+                            .doing("replacing the dates of a file")?;
+                    }
                     self.note_result(id, call, result);
                     self.last_chance = false;
                     self.put(id, Position::Program { signal: 0 })?;
@@ -945,6 +958,22 @@ impl<'a> Tracer<'a> {
                 .go(tid, Resume::ToSyscall, 0)
                 .doing("passing a call")?;
         }
+    }
+
+    fn replace_dates(&self, tid: i32, call: &Call) -> io::Result<()> {
+        let (places, size) = calls::dates(call);
+        if size == 0 {
+            return Ok(());
+        }
+        for place in places {
+            let seconds = dj_sys::read_u64(tid, place)?;
+            if let Some(date) = self.file_times.translate(Duration::from_secs(seconds)) {
+                dj_sys::write_memory(tid, place, &date.as_secs().to_ne_bytes())?;
+                let nanoseconds = u64::from(date.subsec_nanos()).to_ne_bytes();
+                dj_sys::write_memory(tid, place + 8, &nanoseconds[..size])?;
+            }
+        }
+        Ok(())
     }
 
     fn born(&mut self, parent: ThreadId, call: &Call, lending: bool) -> Result<()> {

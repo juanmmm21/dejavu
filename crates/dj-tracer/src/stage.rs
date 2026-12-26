@@ -1,6 +1,6 @@
 //! El sitio donde corre el programa: procesos, red, nombre y ficheros aparte, y siempre iguales.
 
-use dj_core::{Settings, World};
+use dj_core::{FileTimes, Settings, World};
 use dj_sys::Doorbell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, PipeReader, PipeWriter, Read, Seek, Write};
@@ -41,6 +41,7 @@ pub fn read_output(mut output: File) -> io::Result<Vec<u8>> {
 
 pub fn prepare(settings: &Settings, world: &mut World) -> io::Result<Stage> {
     let root = Path::new(&settings.root);
+    dj_sys::set_kernel_clock(FileTimes::BEFORE)?;
     let doorbell = Doorbell::new()?;
     never_throttle_counters()?;
     dj_sys::forbid_cycle_counter()?;

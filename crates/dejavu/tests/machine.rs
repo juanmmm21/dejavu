@@ -62,6 +62,13 @@ fn races_repeat() {
 #[ignore = "needs /dev/kvm"]
 fn threads_that_spin_repeat() {
     assert_repeats("spin", "40");
+    assert_repeats("silent-spin", "40");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn long_computations_full_of_atomics_repeat() {
+    assert_repeats("grind", "20");
 }
 
 #[test]
@@ -100,6 +107,14 @@ fn another_seed_is_another_past() {
     let [one, other] = ["1", "2"].map(|seed| dejavu("run", &["--seed", seed], "everything"));
     assert!(one.status.success() && other.status.success());
     assert_ne!(one.stdout, other.stdout);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn dates_of_files_follow_the_clock_of_the_program() {
+    let output = dejavu("run", &["--seed", "3"], "everything");
+    let said = text(&output);
+    assert!(said.contains("fits: true, kept: true"), "{said}");
 }
 
 #[test]

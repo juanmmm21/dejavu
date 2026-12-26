@@ -11,7 +11,7 @@ mod stage;
 mod status;
 mod tracer;
 
-use dj_core::{Settings, World};
+use dj_core::{FileTimes, Settings, World};
 use stage::Stage;
 use std::error::Error;
 use std::io::{self, Write};
@@ -29,7 +29,10 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let argument = std::env::args().nth(1).ok_or("no settings")?;
+    // Se lanza una vez sin nada más, antes de copiar los ficheros del programa: que su fecha no diga cuándo fue.
+    let Some(argument) = std::env::args().nth(1) else {
+        return Ok(dj_sys::set_kernel_clock(FileTimes::BEFORE)?);
+    };
     let settings: Settings = serde_json::from_str(&argument)?;
     let mut world = World::new(settings.seed);
     let Stage {

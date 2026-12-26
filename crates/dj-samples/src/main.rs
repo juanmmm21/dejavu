@@ -19,10 +19,12 @@ fn main() -> ExitCode {
         "early-timeout" => early_timeout(),
         "everything" => everything(),
         "spin" => spin(),
+        "silent-spin" => silent_spin(),
+        "grind" => grind(),
         "forever" => forever(),
         _ => {
             eprintln!(
-                "usage: dj-samples bank|philosophers|lost-wakeup|early-timeout|everything|spin|forever"
+                "usage: dj-samples bank|philosophers|lost-wakeup|early-timeout|everything|spin|silent-spin|grind|forever"
             );
             ExitCode::from(2)
         }
@@ -117,6 +119,10 @@ fn everything() -> ExitCode {
     println!("address: {:p}", &*Box::new(1));
     let names: HashMap<_, _> = (0..8).map(|number| (number, number)).collect();
     println!("map: {:?}", names.keys().collect::<Vec<_>>());
+    match file_dates() {
+        Ok(text) => println!("files: {text}"),
+        Err(error) => println!("files failed: {error}"),
+    }
     let start = Instant::now();
     let order = Mutex::new(Vec::new());
     thread::scope(|scope| {
@@ -148,6 +154,27 @@ fn everything() -> ExitCode {
     }
     println!("took: {:?}", start.elapsed());
     ExitCode::SUCCESS
+}
+
+fn file_dates() -> std::io::Result<String> {
+    let own = std::fs::metadata(std::env::current_exe()?)?.modified()?;
+    let path = std::env::temp_dir().join(format!("dejavu-{}", std::process::id()));
+    let before = SystemTime::now();
+    std::fs::write(&path, "new")?;
+    let new = std::fs::metadata(&path)?;
+    let chosen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(chosen)?;
+    let kept = std::fs::metadata(&path)?.modified()? == chosen;
+    std::fs::remove_file(&path)?;
+    let modified = new.modified()?;
+    let fits = before <= modified && modified <= SystemTime::now();
+    Ok(format!(
+        "{own:?} {modified:?} {:?} fits: {fits}, kept: {kept}",
+        new.created()?
+    ))
 }
 
 fn children_and_sockets() -> std::io::Result<String> {
@@ -205,6 +232,37 @@ impl UnansweredSocket {
     fn wait(&mut self) -> Option<std::io::ErrorKind> {
         self.ours.read(&mut [0; 1]).err().map(|error| error.kind())
     }
+}
+
+/// Como `spin`, pero sin avisar a la CPU de que solo espera.
+fn silent_spin() -> ExitCode {
+    let ready = Arc::new(AtomicBool::new(false));
+    let theirs = Arc::clone(&ready);
+    let other = thread::spawn(move || theirs.store(true, Ordering::SeqCst));
+    while !ready.load(Ordering::SeqCst) {}
+    let _ = other.join();
+    println!("seen");
+    ExitCode::SUCCESS
+}
+
+/// Cálculo largo lleno de instrucciones de bloqueo, que es donde los Ryzen cuentan saltos de más.
+fn grind() -> ExitCode {
+    let shared = AtomicU64::new(0);
+    thread::scope(|scope| {
+        for id in 0..3_u64 {
+            let shared = &shared;
+            scope.spawn(move || {
+                for number in 0..3_000_000_u64 {
+                    let mixed = (number ^ id).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    if mixed >> 63 == 1 {
+                        shared.fetch_add(mixed >> 40, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    println!("total: {}", shared.into_inner());
+    ExitCode::SUCCESS
 }
 
 /// Espera dando vueltas, sin llamar nunca al sistema.
