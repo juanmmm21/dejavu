@@ -1,0 +1,31 @@
+//! Lo que el trazador le pide a Linux, detrás de funciones seguras. Es el único crate con `unsafe`.
+
+mod counter;
+mod memory;
+mod process;
+mod signals;
+mod trace;
+
+pub use counter::Counter;
+pub use memory::{read_memory, read_u32, read_u64, write_memory};
+pub use process::{
+    bring_loopback_up, enter_root, forbid_cycle_counter, fork, make_mounts_private, mount,
+    prepare_to_be_traced, rejoin_own_processes, set_hostname, socket_timeout, take_priority,
+    unshare,
+};
+pub use signals::{Doorbell, IdleWatch, Ring};
+pub use trace::{
+    Registers, Resume, Status, Stop, SyscallStop, event_message, fault_address, interrupt,
+    registers, resume, seize, set_registers, signal_mask, syscall_stop, wait,
+};
+
+use std::io;
+
+/// Convierte el `-1` de libc en un error.
+fn check(result: libc::c_long) -> io::Result<libc::c_long> {
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
