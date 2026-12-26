@@ -42,7 +42,7 @@ trap 'rm -rf "$scratch"' EXIT
 jobs=${DEJAVU_JOBS:-$((($(nproc) + 1) / 2))}
 # Programas que las pruebas suelen lanzar.
 with=()
-for tool in cat sleep true mkfifo; do
+for tool in cat sleep true false printf mkfifo git; do
     if path=$(command -v "/usr/bin/$tool"); then
         with+=(--with "$path")
     fi
@@ -62,6 +62,13 @@ if ! CARGO_TARGET_DIR=$cache CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-ta
     echo "patrol: the tests of $name do not compile" >&2
     exit 125
 fi
+
+# Las pruebas de un programa lo lanzan desde donde lo deja cargo.
+declare -A programs
+while IFS=$'\t' read -r crate program; do
+    programs[$crate]+="$program"$'\n'
+done < <(jq -r 'select(.executable != null and (.profile.test | not))
+    | [(.manifest_path | split("/")[-2]), .executable] | @tsv' "$scratch/built")
 
 suites=()
 declare -A labels
@@ -95,7 +102,18 @@ for suite in "${suites[@]}"; do
     if [[ -s $next ]]; then
         from=$(<"$next")
     fi
-    options=(--memory 512 "${with[@]}")
+    # Mismo ejecutable y mismo dejavu: si ya se vio que no acaba, no acabará hoy.
+    same="$suite $(stat -c %Y "$(command -v dejavu)")"
+    if [[ -f $next.slow && $(<"$next.slow") == "$same" ]]; then
+        echo "skipped  $label: too slow the last time, and nothing has changed"
+        continue
+    fi
+    options=(--memory 512 --timeout "$((share < 45 ? share : 45))" "${with[@]}")
+    if [[ $label == *.test.* ]]; then
+        while read -r program; do
+            [[ -z $program ]] || options+=(--with "$program")
+        done <<<"${programs[${label%%.*}]:-}"
+    fi
     status=0
     nice dejavu hunt --from "$from" --limit "$share" --jobs "$jobs" "${options[@]}" -- "$suite" \
         >"$scratch/out" 2>"$scratch/err" || status=$?
@@ -105,11 +123,15 @@ for suite in "${suites[@]}"; do
     fi
     if [[ $status -eq 0 ]]; then
         judged=$((judged + 1))
-        echo "ok       $label: $tried seeds from $from"
+        slow=$(sed -nE 's/^dejavu: ([0-9]+) of them did not finish .*/, \1 of them too slow/p' "$scratch/err")
+        echo "ok       $label: $tried seeds from $from$slow"
         continue
     fi
     seed=$(sed -nE 's/^seed ([0-9]+) makes it fail: .*/\1/p' "$scratch/out")
     if [[ $status -ne 1 || -z $seed ]]; then
+        if grep -q "did not finish in time" "$scratch/err"; then
+            echo "$same" >"$next.slow"
+        fi
         echo "skipped  $label: $(tail -n 1 "$scratch/err")"
         continue
     fi
