@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display, Formatter};
 
-/// Cómo acabó el programa.
+/// Cómo acabó el programa, o por qué se dejó de seguir.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -11,6 +11,8 @@ pub enum Outcome {
     Deadlock,
     /// Pasó el máximo de pasos: casi siempre, un hilo que da vueltas para siempre.
     TooLong,
+    /// Ha llegado al paso en el que se pidió pararlo, y sigue ahí.
+    Paused,
 }
 
 impl Outcome {
@@ -27,6 +29,7 @@ impl Display for Outcome {
             Self::Killed(signal) => write!(formatter, "killed by signal {signal}"),
             Self::Deadlock => formatter.write_str("deadlock: every thread waits for another"),
             Self::TooLong => formatter.write_str("still running after the maximum number of steps"),
+            Self::Paused => formatter.write_str("paused at the chosen step"),
         }
     }
 }
@@ -55,10 +58,29 @@ pub struct Report {
     pub log: Vec<String>,
 }
 
-/// En vez de unos `Settings`, le pide al trazador que lleve al disco lo que se haya copiado.
-pub const FLUSH: &str = "flush";
+/// Lo que se le pide al trazador, en su primer argumento y en JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Request {
+    /// Que lo que se copie desde ahora lleve siempre la misma fecha.
+    SetClock,
+    /// Que lleve al disco lo que se haya copiado.
+    Flush,
+    Run(Settings),
+    /// Seguir con el programa que se quedó parado en esta máquina.
+    GoOn(Order),
+    /// Solo se lo pide el trazador a sí mismo: seguir al programa sin depender de quien lo lanzó.
+    Serve(Settings),
+}
 
-/// Lo que se le pide al trazador, en su primer argumento.
+/// Cómo seguir desde donde se paró.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Order {
+    /// Como en [`Settings`].
+    pub margin: u64,
+}
+
+/// Una ejecución: qué programa y con qué semilla.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub seed: u64,
@@ -67,6 +89,8 @@ pub struct Settings {
     /// Procesadores que cree tener el programa. De verdad solo hay uno.
     pub cpus: u32,
     pub log: bool,
+    /// Pararlo cuando lleve estos turnos, para poder congelar la máquina.
+    pub pause_at: Option<u64>,
     /// Saltos que se dejan sin contar antes de un corte. No cambia lo que hace el programa: con más, tarda más y
     /// es más difícil que el corte se pase.
     pub margin: u64,
@@ -75,4 +99,14 @@ pub struct Settings {
     pub directory: String,
     pub arguments: Vec<String>,
     pub environment: Vec<(String, String)>,
+}
+
+impl Settings {
+    /// Con lo que se empieza a seguir el programa.
+    #[must_use]
+    pub fn first_order(&self) -> Order {
+        Order {
+            margin: self.margin,
+        }
+    }
 }

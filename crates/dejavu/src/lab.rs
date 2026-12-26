@@ -1,7 +1,7 @@
 //! Una máquina congelada con el programa dentro, de la que sale un clon por ejecución.
 
 use crate::pack::{self, PackError};
-use dj_core::{FLUSH, Report, Settings};
+use dj_core::{Order, Outcome, Report, Request, Settings};
 use mitosis::{Boot, Limits, Running, Supervisor};
 use mt_protocol::{Client, ClientError, Command, ExitStatus, Output};
 use mt_vm::Template;
@@ -92,6 +92,8 @@ pub struct Plan<'a> {
     pub memory: u64,
     /// Máquinas a la vez, aparte de la congelada.
     pub jobs: usize,
+    /// Máquinas que además se tendrán congeladas a mitad de una ejecución.
+    pub moments: usize,
     pub cpus: u32,
     pub max_steps: u64,
     pub timeout: Duration,
@@ -109,6 +111,38 @@ pub struct Trial {
 impl Trial {
     fn is_certain(&self) -> bool {
         self.report.doubtful == 0
+    }
+}
+
+/// Una ejecución recién parada, con la máquina en la que ha ocurrido.
+#[derive(Debug)]
+struct Attempt {
+    trial: Trial,
+    machine: Running,
+}
+
+/// Una ejecución congelada en un paso. De ella salen todos los clones que hagan falta, y no cambia.
+#[derive(Debug)]
+pub struct Moment {
+    template: Template,
+    seed: u64,
+}
+
+/// Desde dónde se sigue un programa.
+#[derive(Clone, Copy, Debug)]
+pub enum Origin<'a> {
+    /// Desde el principio, con esta semilla.
+    Start { seed: u64, log: bool },
+    /// Con su misma semilla. El resultado cuenta la ejecución entera.
+    Moment(&'a Moment),
+}
+
+impl Origin<'_> {
+    fn seed(self) -> u64 {
+        match self {
+            Self::Start { seed, .. } => seed,
+            Self::Moment(moment) => moment.seed,
+        }
     }
 }
 
@@ -135,6 +169,7 @@ impl Lab {
             cpus: plan.cpus,
             log: false,
             margin: 0,
+            pause_at: None,
             root: ROOT.to_owned(),
             directory: pack::text(&here)?,
             arguments: [pack::text(&program)?]
@@ -151,7 +186,9 @@ impl Lab {
         let limits = Limits {
             // mitosis guarda para cada clon lo que puede escribir él y lo que hace crecer a la congelada, más lo que
             // gasta su proceso. Si en el ordenador no hay tanto libre, avisa aparte.
-            memory: (2 * plan.memory + (128 << 20)) * (plan.jobs as u64 + 1),
+            memory: (2 * plan.memory + (128 << 20)) * (plan.jobs as u64 + 1)
+                // Congelar un clon copia su memoria entera.
+                + plan.memory * plan.moments as u64,
             room: plan.memory,
             cpus: plan.jobs as u32 + 1,
         };
@@ -193,57 +230,66 @@ impl Lab {
         })
     }
 
-    /// Lo que hace el programa con esa semilla. Si la CPU pudo equivocarse contando, repite hasta que dos
+    /// Lo que hace el programa desde ahí. Si la CPU pudo equivocarse contando, repite hasta que dos
     /// ejecuciones coinciden: dos errores iguales no se dan.
-    pub fn run(&self, seed: u64, log: bool) -> Result<Trial> {
-        self.settle(seed, log, self.try_once(seed, log)?)
+    pub fn run(&self, origin: Origin<'_>) -> Result<Trial> {
+        self.settle(origin, self.try_once(origin)?)
     }
 
-    /// Como `run`, con una ejecución ya hecha de esa semilla.
-    pub fn settle(&self, seed: u64, log: bool, first: Trial) -> Result<Trial> {
+    /// Como `run`, con una ejecución ya hecha.
+    pub fn settle(&self, origin: Origin<'_>, first: Trial) -> Result<Trial> {
         if first.is_certain() {
             return Ok(first);
         }
-        let mut seen = vec![first.report.fingerprint];
-        for _ in 0..MAX_REPEATS {
-            let next = self.try_once(seed, log)?;
-            if next.is_certain() || seen.contains(&next.report.fingerprint) {
-                return Ok(next);
-            }
-            seen.push(next.report.fingerprint);
-        }
-        Err(LabError::Unsettled(seed))
+        let seen = vec![first.report.fingerprint];
+        let attempt = |margin| self.attempt(origin, None, margin);
+        Ok(until_certain(origin.seed(), seen, attempt)?.trial)
     }
 
-    /// Una sola ejecución, que puede no ser la que toca si sale dudosa. Si un corte se pasó de largo se sabe
-    /// seguro, y se repite con más margen.
-    pub fn try_once(&self, seed: u64, log: bool) -> Result<Trial> {
-        for margin in MARGINS {
-            let trial = self.attempt(seed, log, margin)?;
-            if trial.report.missed == 0 {
-                return Ok(trial);
-            }
-        }
-        Err(LabError::Unsettled(seed))
+    /// Una sola ejecución, que puede no ser la que toca si sale dudosa.
+    pub fn try_once(&self, origin: Origin<'_>) -> Result<Trial> {
+        let attempt = |margin| self.attempt(origin, None, margin);
+        Ok(without_misses(origin.seed(), attempt)?.trial)
     }
 
-    fn attempt(&self, seed: u64, log: bool, margin: u64) -> Result<Trial> {
-        let settings = Settings {
-            seed,
-            log,
-            margin,
-            ..self.settings.clone()
+    /// Congela la ejecución de esa semilla cuando lleva `step` turnos. Lo que se congela ya no es dudoso: si no,
+    /// todo lo que saliera de ahí sería de un pasado que quizá no existe. Nada si acaba antes.
+    pub fn freeze_at(&self, seed: u64, log: bool, step: u64) -> Result<Option<Moment>> {
+        let origin = Origin::Start { seed, log };
+        let attempt = |margin| self.attempt(origin, Some(step), margin);
+        let Attempt { trial, machine } = until_certain(seed, Vec::new(), attempt)?;
+        if trial.report.outcome != Outcome::Paused {
+            return Ok(None);
+        }
+        let template = machine.freeze()?;
+        Ok(Some(Moment { template, seed }))
+    }
+
+    fn attempt(&self, origin: Origin<'_>, pause_at: Option<u64>, margin: u64) -> Result<Attempt> {
+        let seed = origin.seed();
+        let (template, request) = match origin {
+            Origin::Start { seed, log } => {
+                let settings = Settings {
+                    seed,
+                    log,
+                    margin,
+                    pause_at,
+                    ..self.settings.clone()
+                };
+                (&self.template, Request::Run(settings))
+            }
+            Origin::Moment(moment) => (&moment.template, Request::GoOn(Order { margin })),
         };
         let failed = |reason: String| LabError::Tracer { seed, reason };
-        let argument = serde_json::to_vec(&settings).map_err(|error| failed(error.to_string()))?;
-        let machine = self.supervisor.clone_of(&self.template)?;
+        let arguments = tracer(&request).map_err(|error| failed(error.to_string()))?;
+        let machine = self.supervisor.clone_of(template)?;
         let stream = machine.connect()?;
         // Es un tope por espera, y el trazador no escribe nada hasta el final: vale para el total.
         stream
             .set_read_timeout(Some(self.timeout))
             .map_err(|error| failed(error.to_string()))?;
         let command = Command {
-            arguments: vec![TRACER.into(), argument],
+            arguments,
             ..Command::default()
         };
         let (mut output, mut report) = (Vec::new(), Vec::new());
@@ -276,8 +322,41 @@ impl Lab {
             return Err(failed(String::from_utf8_lossy(&report).trim().to_owned()));
         }
         let report = serde_json::from_slice(&report).map_err(|error| failed(error.to_string()))?;
-        Ok(Trial { report, output })
+        let trial = Trial { report, output };
+        Ok(Attempt { trial, machine })
     }
+}
+
+/// Si un corte se pasó de largo se sabe seguro, y se repite con más margen.
+fn without_misses(seed: u64, attempt: impl Fn(u64) -> Result<Attempt>) -> Result<Attempt> {
+    for margin in MARGINS {
+        let attempt = attempt(margin)?;
+        if attempt.trial.report.missed == 0 {
+            return Ok(attempt);
+        }
+    }
+    Err(LabError::Unsettled(seed))
+}
+
+/// Repite hasta que no haya duda de lo que pasa. `seen` son las huellas dudosas que ya se tienen.
+fn until_certain(
+    seed: u64,
+    mut seen: Vec<u64>,
+    attempt: impl Fn(u64) -> Result<Attempt>,
+) -> Result<Attempt> {
+    for _ in 0..=MAX_REPEATS {
+        let next = without_misses(seed, &attempt)?;
+        let fingerprint = next.trial.report.fingerprint;
+        if next.trial.is_certain() || seen.contains(&fingerprint) {
+            return Ok(next);
+        }
+        seen.push(fingerprint);
+    }
+    Err(LabError::Unsettled(seed))
+}
+
+fn tracer(request: &Request) -> serde_json::Result<Vec<Vec<u8>>> {
+    Ok(vec![TRACER.into(), serde_json::to_vec(request)?])
 }
 
 fn machine_client(machine: &Running) -> Result<Client> {
@@ -286,16 +365,17 @@ fn machine_client(machine: &Running) -> Result<Client> {
 
 /// Lo que se copie después llevará la misma fecha en todas las máquinas.
 fn set_clock(machine: &Running) -> Result<()> {
-    prepare_with(machine, vec![TRACER.into()])
+    prepare_with(machine, &Request::SetClock)
 }
 
 /// Si no, cada clon se pondría a escribir por su cuenta lo que se copió en la congelada, y con unas decenas de MB
 /// eso tarda más que el programa.
 fn flush(machine: &Running) -> Result<()> {
-    prepare_with(machine, vec![TRACER.into(), FLUSH.into()])
+    prepare_with(machine, &Request::Flush)
 }
 
-fn prepare_with(machine: &Running, arguments: Vec<Vec<u8>>) -> Result<()> {
+fn prepare_with(machine: &Running, request: &Request) -> Result<()> {
+    let arguments = tracer(request).map_err(|error| LabError::Preparation(error.to_string()))?;
     let command = Command {
         arguments,
         ..Command::default()

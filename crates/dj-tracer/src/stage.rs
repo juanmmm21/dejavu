@@ -33,7 +33,8 @@ impl Gate {
     }
 }
 
-pub fn read_output(mut output: File) -> io::Result<Vec<u8>> {
+/// Lo escrito hasta ahora. El programa puede seguir escribiendo después: siempre lo hace al final.
+pub fn read_output(mut output: &File) -> io::Result<Vec<u8>> {
     let mut text = Vec::new();
     output.rewind()?;
     output.read_to_end(&mut text)?;

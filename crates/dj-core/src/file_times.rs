@@ -34,7 +34,13 @@ impl FileTimes {
             return None;
         }
         self.opened.push(now);
-        Some(ERA + SLOT * (self.opened.len() as u32 - 1))
+        Some(self.current())
+    }
+
+    /// Dónde empieza el hueco abierto, por si alguien ha movido el reloj del kernel.
+    #[must_use]
+    pub fn current(&self) -> Duration {
+        ERA + SLOT * (self.opened.len() as u32 - 1)
     }
 
     /// La hora del programa que corresponde a una fecha del kernel. `None` si la puso el propio programa.
@@ -58,6 +64,7 @@ mod tests {
         );
         let first = times.open(one).unwrap();
         assert_eq!(times.open(one), None);
+        assert_eq!(times.current(), first);
         let second = times.open(other).unwrap();
         for late in [0, 1, 3_000_000_000] {
             let late = Duration::from_nanos(late);

@@ -68,6 +68,15 @@ impl<'a> Runner<'a> {
         })
     }
 
+    /// Empieza de nuevo en un clon: lo que quedara por avisar es de antes de congelar, y las dudas de entonces ya se
+    /// resolvieron.
+    pub fn start_over(&mut self, margin: u64) -> io::Result<()> {
+        self.margin = margin;
+        self.missed = 0;
+        self.doubtful = 0;
+        self.doorbell.clear()
+    }
+
     /// Lo deja seguir y espera a que pare, acabe o se quede dormido.
     pub fn go(&self, tid: i32, how: Resume, signal: i32) -> io::Result<Event> {
         dj_sys::resume(tid, how, signal)?;

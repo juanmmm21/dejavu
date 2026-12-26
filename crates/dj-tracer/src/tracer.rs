@@ -9,8 +9,8 @@ use crate::runner::{Event, Runner, SYSCALL_SIZE, next_instruction};
 use crate::stage::Gate;
 use crate::status::{self, Signals};
 use dj_core::{
-    FileTimes, Fingerprint, FutexKey, MONOTONIC_START, Next, Outcome, REALTIME_START, Report,
-    Settings, ThreadId, Wait, Wake, World,
+    FileTimes, Fingerprint, FutexKey, MONOTONIC_START, Next, Order, Outcome, REALTIME_START,
+    Report, Settings, ThreadId, Wait, Wake, World,
 };
 use dj_sys::{Counter, Doorbell, Resume, Status, Stop, SyscallStop};
 use std::collections::{BTreeMap, BTreeSet};
@@ -143,6 +143,8 @@ pub struct Tracer<'a> {
     /// El de la llamada en marcha: si se ejecuta, la ruta que se pidió ya no está en memoria.
     launching: Option<String>,
     log: Vec<String>,
+    /// El último turno acabó soltando la CPU.
+    yielding: bool,
     /// Ya se le ha dado tiempo al kernel y nadie ha avanzado desde entonces.
     last_chance: bool,
     /// No se pudo ni ejecutar.
@@ -178,6 +180,7 @@ impl<'a> Tracer<'a> {
             present: BTreeSet::new(),
             launching: None,
             log: Vec::new(),
+            yielding: false,
             last_chance: false,
             never_started: None,
         };
@@ -210,17 +213,20 @@ impl<'a> Tracer<'a> {
         Ok(tracer)
     }
 
-    pub fn run(&mut self) -> Result<Outcome> {
+    /// Sigue hasta que acabe o, con `pause_at`, hasta que lleve esos turnos. Se puede volver a llamar tras una pausa.
+    pub fn run(&mut self, pause_at: Option<u64>) -> Result<Outcome> {
         if let Some(outcome) = self.never_started {
             return Ok(outcome);
         }
-        let mut yielding = false;
         loop {
+            if pause_at.is_some_and(|step| self.steps >= step) {
+                return Ok(Outcome::Paused);
+            }
             self.steps += 1;
             if self.steps > self.settings.max_steps {
                 return Ok(Outcome::TooLong);
             }
-            let Next::Run(id, wake) = self.world.next(yielding) else {
+            let Next::Run(id, wake) = self.world.next(self.yielding) else {
                 if self.last_chance {
                     return Ok(Outcome::Deadlock);
                 }
@@ -231,11 +237,20 @@ impl<'a> Tracer<'a> {
                 continue;
             };
             match self.turn(id, wake)? {
-                Turn::Continue => yielding = false,
-                Turn::Yielded => yielding = true,
+                Turn::Continue => self.yielding = false,
+                Turn::Yielded => self.yielding = true,
                 Turn::Finished(outcome) => return Ok(outcome),
             }
         }
+    }
+
+    /// Prepara lo que haga falta para seguir en un clon de la máquina en la que se paró.
+    pub fn wake_up(&mut self, order: Order) -> Result<()> {
+        // mitosis pone en hora a cada clon, y con esa hora las fechas de los ficheros no dirían nada.
+        dj_sys::set_kernel_clock(self.file_times.current()).doing("dating files")?;
+        self.runner
+            .start_over(order.margin)
+            .doing("watching the processor")
     }
 
     pub fn report(&self, outcome: Outcome, output: &[u8]) -> Report {

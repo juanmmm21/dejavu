@@ -4,7 +4,7 @@ mod seeds;
 
 use clap::{Args, Parser, Subcommand};
 use dj_core::{Outcome, Report};
-use lab::{Lab, LabError, Parts, Plan, Trial};
+use lab::{Lab, LabError, Origin, Parts, Plan, Trial};
 use seeds::{Sweep, sweep};
 use std::io::{self, Write};
 use std::ops::Range;
@@ -125,6 +125,9 @@ struct CheckArgs {
     /// If two runs differ, show this many of the steps they shared before
     #[arg(long, default_value_t = 0)]
     context: usize,
+    /// Run it whole the first time; the second, freeze the machine after this many steps and go on in a clone
+    #[arg(long, value_name = "STEP")]
+    at: Option<u64>,
     #[command(flatten)]
     range: SeedArgs,
     #[command(flatten)]
@@ -177,11 +180,12 @@ fn machine() -> Result<u8, Error> {
 }
 
 impl MachineArgs {
-    fn lab(&self, jobs: usize) -> Result<Lab, Error> {
+    fn lab(&self, jobs: usize, moments: usize) -> Result<Lab, Error> {
         let parts = Parts::find(self.data.as_deref())?;
         let plan = Plan {
             memory: self.memory << 20,
             jobs,
+            moments,
             cpus: self.cpus,
             max_steps: self.max_steps,
             timeout: Duration::from_secs(self.timeout),
@@ -198,7 +202,7 @@ fn exit_code(outcome: Outcome) -> u8 {
         Outcome::Exited(code) => code as u8,
         // Como hace una shell.
         Outcome::Killed(signal) => 128_u8.wrapping_add(signal as u8),
-        Outcome::Deadlock | Outcome::TooLong => FOUND,
+        Outcome::Deadlock | Outcome::TooLong | Outcome::Paused => FOUND,
     }
 }
 
@@ -221,8 +225,11 @@ fn warn(report: &Report) {
 }
 
 fn run(arguments: &RunArgs) -> Result<u8, Error> {
-    let lab = arguments.machine.lab(1)?;
-    let Trial { report, output } = lab.run(arguments.seed, arguments.log)?;
+    let lab = arguments.machine.lab(1, 0)?;
+    let Trial { report, output } = lab.run(Origin::Start {
+        seed: arguments.seed,
+        log: arguments.log,
+    })?;
     io::stdout().write_all(&output)?;
     let mut errors = io::stderr().lock();
     for line in &report.log {
@@ -244,7 +251,7 @@ fn look(arguments: &HuntArgs) -> Result<u8, Error> {
         .range
         .seeds(arguments.limit.map_or(1000, |_| u64::MAX));
     let jobs = arguments.range.jobs(&seeds);
-    let lab = arguments.machine.lab(jobs)?;
+    let lab = arguments.machine.lab(jobs, 0)?;
     let ready = start.elapsed();
     let deadline = arguments
         .limit
@@ -255,7 +262,8 @@ fn look(arguments: &HuntArgs) -> Result<u8, Error> {
         tried,
         found: failures,
     } = sweep(seeds, jobs, arguments.all, deadline, |seed| {
-        let trial = match lab.try_once(seed, false) {
+        let origin = Origin::Start { seed, log: false };
+        let trial = match lab.try_once(origin) {
             // Con el tiempo contado, una semilla lenta no puede echar a perder las demás.
             Err(LabError::TooSlow(_)) if deadline.is_some() => {
                 unfinished.fetch_add(1, Ordering::Relaxed);
@@ -266,7 +274,7 @@ fn look(arguments: &HuntArgs) -> Result<u8, Error> {
         if trial.report.outcome.is_success() {
             return Ok(None);
         }
-        let trial = lab.settle(seed, false, trial)?;
+        let trial = lab.settle(origin, trial)?;
         Ok((!trial.report.outcome.is_success()).then_some(trial))
     })?;
     let spent = start.elapsed().saturating_sub(ready).as_secs_f64();
@@ -286,7 +294,10 @@ fn look(arguments: &HuntArgs) -> Result<u8, Error> {
         return Ok(0);
     };
     // Una semilla que no se repite no le sirve a nadie: se comprueba antes de darla.
-    let again = lab.run(*seed, false)?;
+    let again = lab.run(Origin::Start {
+        seed: *seed,
+        log: false,
+    })?;
     io::stdout().write_all(&first.output)?;
     if failures.len() > 1 || arguments.all {
         println!("{} of {tried} seeds make it fail", failures.len());
@@ -307,15 +318,27 @@ fn look(arguments: &HuntArgs) -> Result<u8, Error> {
 fn check(arguments: &CheckArgs) -> Result<u8, Error> {
     let seeds = arguments.range.seeds(1);
     let jobs = arguments.range.jobs(&seeds);
-    let lab = arguments.machine.lab(jobs)?;
+    let lab = arguments
+        .machine
+        .lab(jobs, arguments.at.map_or(0, |_| jobs))?;
+    let ended = AtomicU64::new(0);
     let differences = sweep(seeds, jobs, true, None, |seed| {
-        let (one, other) = (lab.try_once(seed, true)?, lab.try_once(seed, true)?);
+        let start = Origin::Start { seed, log: true };
+        let moment = match arguments.at {
+            Some(step) => lab.freeze_at(seed, true, step)?,
+            None => None,
+        };
+        let again = moment.as_ref().map_or(start, Origin::Moment);
+        let (one, other) = (lab.try_once(start)?, lab.try_once(again)?);
+        if arguments.at.is_some() && moment.is_none() {
+            ended.fetch_add(1, Ordering::Relaxed);
+        }
         if one.report.fingerprint == other.report.fingerprint {
             return Ok(None);
         }
         let difference = difference(&one, &other, arguments.context);
         // Puede ser solo que la CPU contó mal en una de las dos.
-        match (lab.settle(seed, true, one), lab.settle(seed, true, other)) {
+        match (lab.settle(start, one), lab.settle(again, other)) {
             (Ok(one), Ok(other)) if one.report.fingerprint == other.report.fingerprint => Ok(None),
             (Ok(_) | Err(LabError::Unsettled(_)), Ok(_) | Err(LabError::Unsettled(_))) => {
                 Ok(Some(difference))
@@ -325,6 +348,10 @@ fn check(arguments: &CheckArgs) -> Result<u8, Error> {
     })?;
     for (seed, difference) in &differences.found {
         println!("seed {seed}: {difference}");
+    }
+    let ended = ended.into_inner();
+    if ended > 0 {
+        println!("{ended} of them ended before that step, and were run whole both times");
     }
     println!(
         "{} of {} seeds did exactly the same twice",

@@ -13,6 +13,6 @@ pub use clock::{Clock, MONOTONIC_START, REALTIME_START};
 pub use file_times::FileTimes;
 pub use fingerprint::Fingerprint;
 pub use profile::{GLANCE, Reason, Slice};
-pub use report::{FLUSH, Outcome, Report, Settings};
+pub use report::{Order, Outcome, Report, Request, Settings};
 pub use rng::Rng;
 pub use world::{FutexKey, Next, ThreadId, Wait, Wake, World};
