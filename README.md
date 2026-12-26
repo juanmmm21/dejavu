@@ -24,7 +24,7 @@ dejavu: seed 6: exited with code 1 (262 steps, 3 threads, fingerprint 91c13db204
 
 - **`dejavu hunt`** tries seeds, several machines at a time, until one makes the program fail: a bad exit code, a signal, a deadlock or a run that never ends. Before giving you a seed, it replays it.
 - **`dejavu run --seed N`** repeats that run. With `--log`, it prints every system call, thread switch and signal, in order.
-- **`dejavu check`** runs each seed twice and compares every step. If they differ, it says where, and `--context N` shows the steps before.
+- **`dejavu check`** runs each seed twice and compares every step. If they differ, it says where, and `--context N` shows the steps before. With `--at STEP`, the second run is frozen halfway, after that many steps, and goes on in a clone of the machine: it has to end exactly like the one that never stopped.
 
 It works with ordinary binaries, such as the test executables that `cargo test --no-run` leaves behind. The program and its libraries are copied into the machine; anything else it needs, like data files or other programs, is added with `--with PATH`. If the program looks for another one that is missing, dejavu names it.
 
@@ -33,9 +33,10 @@ It works with ordinary binaries, such as the test executables that `cargo test -
 1. **One frozen machine, one clone per seed.** [mitosis](https://github.com/juanmmm21/mitosis) boots a small Linux machine, the program is copied into it and the machine is frozen. Each seed runs in a clone that is ready in about 4 ms, so no run sees what another left behind.
 2. **One thread at a time.** Inside the machine, a tracer follows the program with `ptrace` and lets a single thread run. The seed decides which one goes next. Locks are handled by the tracer itself, so the seed also decides who gets them.
 3. **Cuts in the middle of a computation.** Races often happen between two plain instructions. The tracer counts conditional branches with the processor's own counter, stops shortly before the chosen point and walks the rest one instruction at a time, so a thread always loses the CPU at exactly the same place. A small kernel patch does that walk without leaving the kernel.
-4. **Nothing from outside.** File dates, ports chosen by the system, process start times and the timers of the local network would change on every run, so they come from the seed or are fixed.
-5. **A clock that belongs to the seed.** Time moves with the work done and jumps ahead when every thread is asleep: a one-minute sleep costs nothing. Some seeds make a timeout expire early, but never by more than a loaded computer could.
-6. **Seeds with character.** Some switch threads at every chance and others let one run for a long time; half of them use priorities. Different bugs need different schedules.
+4. **Nothing from outside.** File dates, ports chosen by the system, process start times, the internal numbers of pipes and sockets and the timers of the local network would change on every run, so they come from the seed or are fixed.
+5. **Freezing halfway.** The whole machine can also be frozen at any step of a run, with the program, its files and its connections as they were. The tracer lives in a process of its own, so it wakes up in each clone and carries on.
+6. **A clock that belongs to the seed.** Time moves with the work done and jumps ahead when every thread is asleep: a one-minute sleep costs nothing. Some seeds make a timeout expire early, but never by more than a loaded computer could.
+7. **Seeds with character.** Some switch threads at every chance and others let one run for a long time; half of them use priorities. Different bugs need different schedules.
 
 ## Measured
 
