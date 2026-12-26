@@ -14,7 +14,7 @@ const FAR: u64 = 2048;
 /// se nota y se repite la ejecución con más margen.
 const CAUTION: u64 = 4;
 /// Instrucciones que se miran para saber si un hilo da vueltas: esos bucles son cortos.
-const LOOP: usize = 64;
+const LOOP: usize = 128;
 /// Cada mirada tarda tantas veces más que la anterior: quien no esperaba al principio seguramente calcula.
 const RARER: u64 = 16;
 const PAGE: u64 = 4096;
@@ -129,17 +129,15 @@ impl<'a> Runner<'a> {
         let mut signal = signal;
         let mut left = slice.branches;
         let mut next = GLANCE;
-        // Mirar no cambia nada: si está trabajando, da igual que se le haya mirado un poco antes o después.
         while slice.patient && left > next {
             let stop = self.advance(tid, counter, next, &mut signal, &mut doubtful)?;
             if let Some(event) = stop {
                 return Ok(event);
             }
+            // Aunque no se le corte: mirando un poco más allá quizá se habría visto otra cosa.
+            self.doubtful += u64::from(std::mem::take(&mut doubtful));
             match self.look_for_a_wait(tid)? {
-                Glance::Spinning => {
-                    self.doubtful += u64::from(doubtful);
-                    return Ok(Event::Cut(Reason::Spinning));
-                }
+                Glance::Spinning => return Ok(Event::Cut(Reason::Spinning)),
                 Glance::Working => {}
                 Glance::Stopped(event) => return Ok(event),
             }
@@ -202,15 +200,26 @@ impl<'a> Runner<'a> {
             // registros de la CPU, y ahora vienen cientos de pasos sueltos: cuestan la mitad sin él.
             drop(active);
         }
-        while left > 0 {
-            let kind = next_instruction(tid)?;
-            if let Some(event) = self.step(tid, kind, *signal)? {
-                return Ok(Some(event));
-            }
-            *signal = 0;
-            left -= u64::from(kind == Kind::ConditionalBranch);
+        if left == 0 {
+            return Ok(None);
         }
-        Ok(None)
+        let kind = next_instruction(tid)?;
+        left -= u64::from(kind == Kind::ConditionalBranch);
+        if left == 0 || kind == Kind::Syscall {
+            return self.step(tid, kind, std::mem::take(signal));
+        }
+        let signal = std::mem::take(signal);
+        dj_sys::resume(tid, Resume::StepBranches(left as usize), signal)?;
+        Ok(match dj_sys::wait(tid, true)? {
+            Some(Status::Stopped(Stop::Signal(libc::SIGTRAP))) => None,
+            Some(Status::Stopped(Stop::Requested)) | None => {
+                // Alguien lo ha parado a medias, y no se sabe cuántos llevaba.
+                self.missed += 1;
+                Some(Event::Cut(Reason::Spent))
+            }
+            Some(Status::Stopped(stop)) => Some(Event::Stopped(stop)),
+            Some(status) => Some(Event::Gone(status)),
+        })
     }
 
     /// Una instrucción. Si es una llamada al sistema, para al entrar en ella, como corriendo seguido.
@@ -222,17 +231,17 @@ impl<'a> Runner<'a> {
         Ok((event != Event::Stopped(Stop::Signal(libc::SIGTRAP))).then_some(event))
     }
 
-    /// Un hilo que espera sin soltar la CPU lo dice con `pause`, o vuelve al mismo sitio sin haber cambiado nada.
+    /// Un hilo que espera sin soltar la CPU lo dice con `pause`, o da dos vueltas seguidas idénticas.
     fn look_for_a_wait(&self, tid: i32) -> io::Result<Glance> {
         let mut seen = Vec::with_capacity(LOOP);
         for _ in 0..LOOP {
             let registers = dj_sys::registers(tid)?;
             let place = general(&registers);
             let kind = instruction_at(tid, registers.rip);
-            if kind == Kind::Pause || seen.contains(&place) {
+            seen.push(place);
+            if kind == Kind::Pause || ends_in_two_equal_laps(&seen) {
                 return Ok(Glance::Spinning);
             }
-            seen.push(place);
             if let Some(event) = self.step(tid, kind, 0)? {
                 return Ok(Glance::Stopped(event));
             }
@@ -293,6 +302,20 @@ impl<'a> Runner<'a> {
     }
 }
 
+/// Volver una vez al mismo sitio con los mismos registros no basta: sin optimizar, los contadores están en memoria, y
+/// solo se les ve cambiar en mitad de la vuelta.
+fn ends_in_two_equal_laps<T: PartialEq>(seen: &[T]) -> bool {
+    let Some((last, before)) = seen.split_last() else {
+        return false;
+    };
+    let Some(lap) = before.iter().rev().position(|place| place == last) else {
+        return false;
+    };
+    let lap = lap + 1;
+    let length = seen.len();
+    length >= 2 * lap && seen[length - lap..] == seen[length - 2 * lap..length - lap]
+}
+
 /// Lo que tiene que repetirse para que un bucle no esté haciendo nada.
 fn general(registers: &libc::user_regs_struct) -> [u64; 18] {
     let it = registers;
@@ -315,4 +338,25 @@ fn instruction_at(tid: i32, address: u64) -> Kind {
         .or_else(|_| dj_sys::read_memory(tid, address, &mut code[..here]).map(|()| here));
     // Si no se puede leer, el programa tampoco podrá ejecutarla: que falle él.
     read.map_or(Kind::Other, |length| instruction::kind(&code[..length]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_two_equal_laps_are_a_wait() {
+        for (seen, waits) in [
+            (&[][..], false),
+            (&[1], false),
+            (&[1, 1], true),
+            (&[1, 2, 3, 1], false),
+            (&[1, 2, 3, 1, 2], false),
+            (&[9, 1, 2, 3, 1, 2, 3], true),
+            // El contador solo asoma a mitad de la vuelta.
+            (&[1, 70, 3, 1, 71, 3, 1, 72, 3], false),
+        ] {
+            assert_eq!(ends_in_two_equal_laps(seen), waits, "{seen:?}");
+        }
+    }
 }

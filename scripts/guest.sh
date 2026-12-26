@@ -11,12 +11,25 @@ revision="$(sed -n 's/^mitosis = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)"
 [[ -r /dev/kvm && -w /dev/kvm ]] || { echo "no access to /dev/kvm" >&2; exit 1; }
 
 mkdir -p images
-version="$revision $(sha256sum < guest/config.fragment)"
+version="$revision $(cat guest/config.fragment guest/step-branches.patch | sha256sum)"
 if [[ "$(cat images/revision 2>/dev/null)" != "$version" ]]; then
     [[ -d "$source_dir" ]] || git clone --quiet https://github.com/juanmmm21/mitosis "$source_dir"
     git -C "$source_dir" fetch --quiet origin
     git -C "$source_dir" checkout --quiet --force --detach "$revision"
     cat guest/config.fragment >> "$source_dir/guest/kernel/config.fragment"
+    # mitosis compila el código que encuentre ya descomprimido: se le deja cambiado.
+    build="$source_dir/images/build"
+    kernel="linux-$(sed -n 's/^VERSION=//p' "$source_dir/guest/kernel/build.sh")"
+    if [[ ! -f "$build/$kernel.tar.xz" ]]; then
+        mkdir -p "$build"
+        curl -fsSL --retry 3 -o "$build/$kernel.part" "https://cdn.kernel.org/pub/linux/kernel/v6.x/$kernel.tar.xz"
+        mv "$build/$kernel.part" "$build/$kernel.tar.xz"
+    fi
+    checksum="$(sed -n 's/^SHA256=//p' "$source_dir/guest/kernel/build.sh")"
+    echo "$checksum  $build/$kernel.tar.xz" | sha256sum --check --quiet
+    rm -rf "${build:?}/$kernel"
+    tar -xf "$build/$kernel.tar.xz" -C "$build"
+    patch --quiet --strip 1 --directory "$build/$kernel" < guest/step-branches.patch
     "$source_dir/guest/kernel/build.sh"
     (cd "$source_dir" && cargo build --quiet --release --locked --package mt-agent --target "$target")
     cp "$source_dir/images/vmlinux" images/vmlinux

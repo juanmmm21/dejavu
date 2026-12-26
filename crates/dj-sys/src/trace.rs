@@ -11,6 +11,8 @@ pub type Registers = libc::user_regs_struct;
 const PTRACE_GETSIGMASK: u32 = 0x420a;
 const PTRACE_GET_SYSCALL_INFO: u32 = 0x420e;
 const PTRACE_EVENT_STOP: i32 = 128;
+/// La añade al kernel de la máquina `guest/step-branches.patch`.
+const PTRACE_STEP_BRANCHES: u32 = 0x4300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resume {
@@ -18,6 +20,9 @@ pub enum Resume {
     ToSyscall,
     /// Una sola instrucción.
     Step,
+    /// Una instrucción y todas las que hagan falta después para acabar tantos saltos condicionales. El kernel va paso
+    /// a paso por su cuenta y no se pasa ni una. Si antes hay una llamada al sistema, para al entrar en ella.
+    StepBranches(usize),
     Free,
 }
 
@@ -73,12 +78,13 @@ pub fn seize(tid: i32) -> io::Result<()> {
 
 /// `signal` es la señal que se le entrega al seguir; cero, ninguna.
 pub fn resume(tid: i32, how: Resume, signal: i32) -> io::Result<()> {
-    let operation = match how {
-        Resume::ToSyscall => libc::PTRACE_SYSCALL,
-        Resume::Step => libc::PTRACE_SINGLESTEP,
-        Resume::Free => libc::PTRACE_CONT,
+    let (operation, argument) = match how {
+        Resume::ToSyscall => (libc::PTRACE_SYSCALL as i64, 0),
+        Resume::Step => (libc::PTRACE_SINGLESTEP as i64, 0),
+        Resume::StepBranches(count) => (PTRACE_STEP_BRANCHES.into(), count),
+        Resume::Free => (libc::PTRACE_CONT as i64, 0),
     };
-    request(operation, tid, 0, signal as usize).map(drop)
+    request(operation, tid, argument, signal as usize).map(drop)
 }
 
 pub fn interrupt(tid: i32) -> io::Result<()> {

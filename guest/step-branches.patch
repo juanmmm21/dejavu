@@ -1,0 +1,102 @@
+--- a/arch/x86/include/asm/processor.h
++++ b/arch/x86/include/asm/processor.h
+@@ -477,6 +477,10 @@
+ 	struct perf_event	*ptrace_bps[HBP_NUM];
+ 	/* Debug status used for traps, single steps, etc... */
+ 	unsigned long           virtual_dr6;
++	/* Conditional branches left before a stepped task stops. */
++	unsigned long		step_branches;
++	/* The instruction being stepped is one of them. */
++	bool			step_on_branch;
+ 	/* Keep track of the exact dr7 value set by the user */
+ 	unsigned long           ptrace_dr7;
+ 	/* Fault info: */
+--- a/arch/x86/kernel/traps.c
++++ b/arch/x86/kernel/traps.c
+@@ -1171,6 +1171,55 @@
+ 	local_db_restore(dr7);
+ }
+ 
++/*
++ * dejavu: keep stepping without telling the tracer until the task has retired
++ * the branches it was given (PTRACE_STEP_BRANCHES). Returns true if it must go
++ * on. A system call ends the walk with a normal entry stop.
++ */
++static bool step_to_next_branch(struct pt_regs *regs)
++{
++	struct thread_struct *thread = &current->thread;
++	unsigned long room = PAGE_SIZE - offset_in_page(regs->ip);
++	u8 code[MAX_INSN_SIZE] = { };
++	size_t length = sizeof(code), i;
++
++	if (!thread->step_branches)
++		return false;
++	if (thread->step_on_branch) {
++		thread->step_on_branch = false;
++		if (!--thread->step_branches)
++			return false;
++	}
++	/* There may be nothing after this page. */
++	if (copy_from_user(code, (void __user *)regs->ip, length)) {
++		length = min_t(size_t, length, room);
++		memset(code, 0, sizeof(code));
++		if (copy_from_user(code, (void __user *)regs->ip, length))
++			return true;
++	}
++	for (i = 0; i < length - 1; i++) {
++		switch (code[i]) {
++		case 0x26: case 0x2e: case 0x36: case 0x3e:
++		case 0x40 ... 0x4f:
++		case 0x64 ... 0x67:
++		case 0xf0: case 0xf2: case 0xf3:
++			continue;
++		}
++		break;
++	}
++	if (code[i] == 0x0f && i + 1 < length && code[i + 1] == 0x05) {
++		thread->step_branches = 0;
++		set_task_syscall_work(current, SYSCALL_TRACE);
++		user_disable_single_step(current);
++	} else if ((code[i] >= 0x70 && code[i] <= 0x7f) ||
++		   (code[i] >= 0xe0 && code[i] <= 0xe3) ||
++		   (code[i] == 0x0f && i + 1 < length &&
++		    code[i + 1] >= 0x80 && code[i + 1] <= 0x8f)) {
++		thread->step_on_branch = true;
++	}
++	return true;
++}
++
+ static noinstr void exc_debug_user(struct pt_regs *regs, unsigned long dr6)
+ {
+ 	bool icebp;
+@@ -1231,6 +1280,9 @@
+ 	if (dr6 & DR_BUS_LOCK)
+ 		handle_bus_lock(regs);
+ 
++	if ((dr6 & DR_STEP) && step_to_next_branch(regs))
++		goto out_irq;
++
+ 	/* Add the virtual_dr6 bits for signals. */
+ 	dr6 |= current->thread.virtual_dr6;
+ 	if (dr6 & (DR_STEP | DR_TRAP_BITS) || icebp)
+--- a/kernel/ptrace.c
++++ b/kernel/ptrace.c
+@@ -1337,8 +1337,18 @@
+ #endif
+ 	case PTRACE_SYSCALL:
+ 	case PTRACE_CONT:
++		child->thread.step_branches = 0;
+ 		return ptrace_resume(child, request, data);
+ 
++	/*
++	 * dejavu: run the next instruction and then as many more as it takes to
++	 * retire addr conditional branches.
++	 */
++	case 0x4300:
++		child->thread.step_branches = addr;
++		child->thread.step_on_branch = false;
++		return ptrace_resume(child, PTRACE_SINGLESTEP, data);
++
+ 	case PTRACE_KILL:
+ 		send_sig_info(SIGKILL, SEND_SIG_NOINFO, child);
+ 		return 0;
