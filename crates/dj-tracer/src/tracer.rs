@@ -30,7 +30,7 @@ const MAX_RANDOM: u64 = 1 << 20;
 const GRACE: Duration = Duration::from_millis(50);
 /// Dónde ve el programa la copia de un `stat`.
 const STAT_COPY: &str = "/dev/.dejavu-stat";
-const LONGEST_STAT_PATH: usize = 64;
+const LONGEST_PATH: usize = 128;
 const PAGE: u64 = 4096;
 const MAX_LOG: usize = 200_000;
 
@@ -137,6 +137,11 @@ pub struct Tracer<'a> {
     steps: u64,
     cuts: u64,
     refused: BTreeSet<String>,
+    absent: BTreeSet<String>,
+    /// Programas que sí estaban, quizá después de buscarlos en otras carpetas.
+    present: BTreeSet<String>,
+    /// El de la llamada en marcha: si se ejecuta, la ruta que se pidió ya no está en memoria.
+    launching: Option<String>,
     log: Vec<String>,
     /// Ya se le ha dado tiempo al kernel y nadie ha avanzado desde entonces.
     last_chance: bool,
@@ -169,6 +174,9 @@ impl<'a> Tracer<'a> {
             steps: 0,
             cuts: 0,
             refused: BTreeSet::new(),
+            absent: BTreeSet::new(),
+            present: BTreeSet::new(),
+            launching: None,
             log: Vec::new(),
             last_chance: false,
             never_started: None,
@@ -244,6 +252,7 @@ impl<'a> Tracer<'a> {
             missed: self.runner.missed,
             doubtful: self.runner.doubtful,
             refused: self.refused.iter().cloned().collect(),
+            absent: self.absent.difference(&self.present).cloned().collect(),
             log: self.log.clone(),
         }
     }
@@ -453,6 +462,10 @@ impl<'a> Tracer<'a> {
                 if call.number() == libc::SYS_set_tid_address {
                     let thread = self.threads.get_mut(&id).ok_or(Error::Unknown(id))?;
                     thread.clear_on_exit = call.argument(0);
+                }
+                if call.number() == libc::SYS_execve {
+                    let tid = self.thread(id)?.tid;
+                    self.launching = self.program_name(tid, call.argument(0));
                 }
                 let turn = self.pass(id, &call, None)?;
                 self.world.changed();
@@ -952,6 +965,7 @@ impl<'a> Tracer<'a> {
                         self.replace_dates(tid, call)
                             .doing("replacing the dates of a file")?;
                     }
+                    self.look_up_program(tid, call, result);
                     self.note_result(id, call, result);
                     self.last_chance = false;
                     self.put(id, Position::Program { signal: 0 })?;
@@ -964,7 +978,10 @@ impl<'a> Tracer<'a> {
                     self.put(id, Position::Lending(*call))?;
                     return Ok(Turn::Continue);
                 }
-                Event::Stopped(Stop::Exec) => self.replaced(id)?,
+                Event::Stopped(Stop::Exec) => {
+                    self.present.extend(self.launching.take());
+                    self.replaced(id)?;
+                }
                 Event::Stopped(Stop::Exit) => return self.end(id),
                 event => return Err(Error::Unexpected(id, event)),
             }
@@ -1023,23 +1040,39 @@ impl<'a> Tracer<'a> {
         self.settle(id, call, result)
     }
 
+    /// Apunta si un programa que se ha buscado estaba donde se buscó.
+    fn look_up_program(&mut self, tid: i32, call: &Call, result: i64) {
+        self.launching = None;
+        let missing = result == -i64::from(libc::ENOENT);
+        let Some(argument) = calls::program(call).filter(|_| missing || result == 0) else {
+            return;
+        };
+        let name = self.program_name(tid, call.argument(argument));
+        if missing {
+            self.absent.extend(name);
+        } else {
+            self.present.extend(name);
+        }
+    }
+
+    /// El nombre de un programa, si esa ruta es de una de las carpetas donde se buscan.
+    fn program_name(&self, tid: i32, address: u64) -> Option<String> {
+        let path = read_path(tid, address)?;
+        let (folder, name) = path.rsplit_once('/')?;
+        let mut variables = self.settings.environment.iter();
+        let (_, folders) = variables.rfind(|(name, _)| name == "PATH")?;
+        (!name.is_empty() && folders.split(':').any(|it| it == folder)).then(|| name.to_owned())
+    }
+
     /// Si esa ruta es la de un `stat` que existe, deja la copia hecha.
     fn copy_stat(&self, id: ThreadId, address: u64) -> io::Result<bool> {
         let Some(&Thread { tid, process, .. }) = self.threads.get(&id) else {
             return Ok(false);
         };
-        let mut start = [0; 6];
-        // Una ruta que no se puede leer es cosa del kernel.
-        if dj_sys::read_memory(tid, address, &mut start).is_err() || &start != b"/proc/" {
-            return Ok(false);
-        }
-        let mut path = vec![0; ((PAGE - address % PAGE) as usize).min(LONGEST_STAT_PATH)];
-        dj_sys::read_memory(tid, address, &mut path)?;
-        let end = path.iter().position(|byte| *byte == 0);
-        let owner = end
-            .and_then(|end| std::str::from_utf8(&path[..end]).ok())
-            .and_then(proc_files::owner);
-        let Some(owner) = owner else {
+        let Some(owner) = read_path(tid, address)
+            .as_deref()
+            .and_then(proc_files::owner)
+        else {
             return Ok(false);
         };
         let number = |tid| status::own_number(tid).map(Option::unwrap_or_default);
@@ -1344,6 +1377,20 @@ impl<'a> Tracer<'a> {
         }
         Ok(())
     }
+}
+
+/// Una ruta corta del programa. `None` si no se entiende: con las demás no hay nada que hacer.
+fn read_path(tid: i32, address: u64) -> Option<String> {
+    let mut path = vec![0; ((PAGE - address % PAGE) as usize).min(LONGEST_PATH)];
+    dj_sys::read_memory(tid, address, &mut path).ok()?;
+    if path.iter().all(|byte| *byte != 0) && path.len() < LONGEST_PATH {
+        // Sigue en la página de al lado.
+        let mut rest = vec![0; LONGEST_PATH - path.len()];
+        dj_sys::read_memory(tid, address + path.len() as u64, &mut rest).ok()?;
+        path.extend(rest);
+    }
+    path.truncate(path.iter().position(|byte| *byte == 0)?);
+    String::from_utf8(path).ok()
 }
 
 /// Lo que devuelve el kernel por dentro para que una llamada se repita. El programa nunca lo ve.

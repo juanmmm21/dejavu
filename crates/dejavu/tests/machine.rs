@@ -119,6 +119,18 @@ fn dates_of_files_follow_the_clock_of_the_program() {
 
 #[test]
 #[ignore = "needs /dev/kvm"]
+fn says_which_program_is_missing() {
+    let without = dejavu("run", &[], "outsider");
+    let said = String::from_utf8_lossy(&without.stderr);
+    let line = said.lines().find(|line| line.contains("looked for sleep"));
+    let (_, path) = line.unwrap().split_once("--with ").unwrap();
+    let with = dejavu("run", &["--with", path], "outsider");
+    assert!(with.status.success());
+    assert!(!String::from_utf8_lossy(&with.stderr).contains("looked for"));
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
 fn a_program_that_never_ends_is_given_up() {
     let output = dejavu("run", &["--max-steps", "2000"], "forever");
     assert_eq!(output.status.code(), Some(1));

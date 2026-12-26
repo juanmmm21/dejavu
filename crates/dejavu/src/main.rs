@@ -204,6 +204,15 @@ fn warn(report: &Report) {
             report.refused.join(", ")
         );
     }
+    for name in &report.absent {
+        // Si tampoco está en este ordenador, es que el programa ya cuenta con que puede faltar.
+        if let Ok(path) = pack::find(name) {
+            eprintln!(
+                "dejavu: the program looked for {name}, which is not in the machine: add it with --with {}",
+                path.display()
+            );
+        }
+    }
 }
 
 fn run(arguments: &RunArgs) -> Result<u8, Error> {

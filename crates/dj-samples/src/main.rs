@@ -21,10 +21,11 @@ fn main() -> ExitCode {
         "spin" => spin(),
         "silent-spin" => silent_spin(),
         "grind" => grind(),
+        "outsider" => outsider(),
         "forever" => forever(),
         _ => {
             eprintln!(
-                "usage: dj-samples bank|philosophers|lost-wakeup|early-timeout|everything|spin|silent-spin|grind|forever"
+                "usage: dj-samples bank|philosophers|lost-wakeup|early-timeout|everything|spin|silent-spin|grind|outsider|forever"
             );
             ExitCode::from(2)
         }
@@ -260,6 +261,14 @@ impl UnansweredSocket {
 
     fn wait(&mut self) -> Option<std::io::ErrorKind> {
         self.ours.read(&mut [0; 1]).err().map(|error| error.kind())
+    }
+}
+
+/// Necesita un programa que no viene en la máquina.
+fn outsider() -> ExitCode {
+    match Command::new("sh").args(["-c", "sleep 1"]).status() {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
     }
 }
 

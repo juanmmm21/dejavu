@@ -49,6 +49,8 @@ pub struct Report {
     pub doubtful: u64,
     /// Llamadas al sistema que se negaron porque aún no se saben repetir.
     pub refused: Vec<String>,
+    /// Programas que se buscaron donde suelen estar y no aparecieron en la máquina.
+    pub absent: Vec<String>,
     /// Qué hizo cada hilo, si se pidió.
     pub log: Vec<String>,
 }

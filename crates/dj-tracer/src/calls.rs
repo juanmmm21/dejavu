@@ -146,6 +146,15 @@ pub fn plan(call: &Call) -> Plan {
     }
 }
 
+/// En qué argumento va la ruta de un programa que quizá se quiera ejecutar. Las shells miran si existe antes de lanzarlo.
+pub fn program(call: &Call) -> Option<usize> {
+    match call.number() {
+        libc::SYS_execve | libc::SYS_stat | libc::SYS_access => Some(0),
+        libc::SYS_newfstatat | libc::SYS_faccessat | libc::SYS_faccessat2 => Some(1),
+        _ => None,
+    }
+}
+
 /// Si el kernel puede tener que elegir un puerto para el socket.
 pub fn may_take_a_port(call: &Call) -> bool {
     match call.number() {
