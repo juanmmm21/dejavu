@@ -36,6 +36,14 @@ El camino 3, **dentro de una máquina de mitosis**. El programa no se toca ni se
   contador de ciclos de la CPU se intercepta.
 - **Azar**: `getrandom`, `/dev/urandom` y los bytes que el kernel da a cada programa al nacer.
 - **Direcciones de memoria**: sin aleatorizar.
+- **Fechas de los ficheros**: las pone el kernel con su reloj, que el programa nunca ve. Antes de cada llamada se mueve
+  a un hueco nuevo de 100 s, por el año 2200, y al leer una fecha se cambia por la hora virtual de cuando se abrió ese
+  hueco. Un reloj parado no valdría: el kernel lo hace correr mientras trabaja.
+- **Puertos**: al kernel se le deja un rango de uno solo cada vez que puede tener que elegir.
+- **Red interna**: Linux retrasa los acuses de recibo hasta 40 ms, y quien envía trozos pequeños los espera. Se le pide
+  a la ruta local que conteste en el acto, y así ningún dato llega cuando diga un temporizador de verdad.
+- **`/proc`**: `uptime`, `stat`, `meminfo`, `loadavg` y `boot_id` son ficheros fijos. A quien abre el `stat` de un proceso
+  se le da una copia sin tiempos de CPU ni memoria medida, y con la hora virtual en que nació.
 - **Lo que aún no se sabe repetir se niega y se dice** (`timerfd`, `setitimer`, `io_uring` y otras), en vez de dejarlo
   pasar en silencio.
 
@@ -53,6 +61,9 @@ El camino 3, **dentro de una máquina de mitosis**. El programa no se toca ni se
 - Solo se encuentran fallos de **orden, tiempo y azar**. Con un hilo cada vez, la memoria se ve siempre en orden: un
   `Relaxed` que solo falla en otro procesador no aparecerá.
 - Un hilo que ya no puede avanzar porque todos esperan a otro es un bloqueo mutuo, y se detecta al momento.
-- Cada llamada al sistema cuesta varias paradas. Con muchos hilos y mucha cuenta es de 20 a 130 veces más lento que
-  fuera.
-- Solo Linux x86_64. Los programas externos que use el probado hay que pedirlos con `--with`; `/bin/sh` va siempre.
+- Cada llamada al sistema cuesta varias paradas. En pruebas de verdad suele ser de 20 a 30 veces más lento que fuera,
+  y hasta 180.
+- Solo Linux x86_64. Los programas externos que use el probado hay que pedirlos con `--with`; `/bin/sh` va siempre, y si
+  falta alguno se dice cuál.
+- **Sin cubrir**: `RDRAND`, `/proc/<pid>/status`, `/proc/sys/kernel/random/uuid`, los `stat` abiertos por ruta relativa y
+  el `exec` desde un hilo que no es el primero.
