@@ -1,0 +1,303 @@
+mod lab;
+mod pack;
+mod seeds;
+
+use clap::{Args, Parser, Subcommand};
+use dj_core::{Outcome, Report};
+use lab::{Lab, LabError, Parts, Plan, Trial};
+use seeds::{Sweep, sweep};
+use std::io::{self, Write};
+use std::ops::Range;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+/// Fallo de dejavu y no del programa que se prueba, como hace Docker.
+const OWN_FAILURE: u8 = 125;
+const FOUND: u8 = 1;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Replay a program exactly from a seed, and hunt for the seeds that break it"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the program once with a seed: the same seed always does the same
+    Run(RunArgs),
+    /// Try many seeds until one makes the program fail
+    Hunt(HuntArgs),
+    /// Run the program twice with each seed and compare every step
+    Check(CheckArgs),
+    /// Proceso de una máquina: lo lanza el supervisor de mitosis.
+    #[command(hide = true, name = mitosis::MACHINE_COMMAND)]
+    Machine,
+}
+
+#[derive(Args)]
+struct MachineArgs {
+    /// Directory with the kernel, init, tracer and disk
+    #[arg(long, env = "DEJAVU_DATA")]
+    data: Option<PathBuf>,
+    /// Memory of the machine in MiB
+    #[arg(long, default_value_t = 256)]
+    memory: u64,
+    /// Processors the program believes it has
+    #[arg(long, default_value_t = 4)]
+    cpus: u32,
+    /// Give up on a run after this many scheduling steps
+    #[arg(long, default_value_t = 1_000_000)]
+    max_steps: u64,
+    /// Give up on a run after this many seconds of real time
+    #[arg(long, default_value_t = 60)]
+    timeout: u64,
+    /// Copy this file or directory into the machine, at the same path; can be repeated
+    #[arg(long = "with", value_name = "PATH")]
+    files: Vec<PathBuf>,
+    /// Set an environment variable; can be repeated
+    #[arg(short, long = "env", value_name = "NAME=VALUE", value_parser = variable)]
+    environment: Vec<(String, String)>,
+    /// Program and its arguments
+    #[arg(last = true, required = true)]
+    program: Vec<String>,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Print what every thread did, on standard error
+    #[arg(long)]
+    log: bool,
+    #[command(flatten)]
+    machine: MachineArgs,
+}
+
+#[derive(Args)]
+struct SeedArgs {
+    /// How many seeds to try [default: 1000 to hunt, 1 to check]
+    #[arg(long)]
+    seeds: Option<u64>,
+    /// First seed
+    #[arg(long, default_value_t = 0)]
+    from: u64,
+    /// Machines at the same time
+    #[arg(long, default_value_t = default_jobs())]
+    jobs: usize,
+}
+
+impl SeedArgs {
+    fn seeds(&self, default: u64) -> Range<u64> {
+        self.from..self.from.saturating_add(self.seeds.unwrap_or(default))
+    }
+
+    fn jobs(&self, seeds: &Range<u64>) -> usize {
+        let needed = usize::try_from(seeds.end - seeds.start).unwrap_or(usize::MAX);
+        self.jobs.min(needed).clamp(1, 64)
+    }
+}
+
+#[derive(Args)]
+struct HuntArgs {
+    #[command(flatten)]
+    range: SeedArgs,
+    /// Do not stop at the first failure: try every seed and count
+    #[arg(long)]
+    all: bool,
+    #[command(flatten)]
+    machine: MachineArgs,
+}
+
+#[derive(Args)]
+struct CheckArgs {
+    #[command(flatten)]
+    range: SeedArgs,
+    #[command(flatten)]
+    machine: MachineArgs,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error(transparent)]
+    Lab(#[from] LabError),
+    #[error("writing the result: {0}")]
+    Output(#[from] io::Error),
+    #[error("serving a machine: {0}")]
+    Machine(#[from] mitosis::ControlError),
+}
+
+fn default_jobs() -> usize {
+    // Buena parte del tiempo de una semilla es esperar a que se cree y se destruya su máquina.
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
+fn variable(text: &str) -> Result<(String, String), String> {
+    match text.split_once('=') {
+        Some((name, value)) if !name.is_empty() => Ok((name.to_owned(), value.to_owned())),
+        _ => Err("it must look like NAME=value".to_owned()),
+    }
+}
+
+fn main() -> ExitCode {
+    let result = match Cli::parse().command {
+        Command::Run(arguments) => run(&arguments),
+        Command::Hunt(arguments) => look(&arguments),
+        Command::Check(arguments) => check(&arguments),
+        Command::Machine => machine(),
+    };
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("dejavu: {error}");
+            ExitCode::from(OWN_FAILURE)
+        }
+    }
+}
+
+/// El supervisor deja su socket en la entrada estándar.
+fn machine() -> Result<u8, Error> {
+    let socket = io::stdin().as_fd().try_clone_to_owned()?;
+    mitosis::serve_machine(UnixStream::from(socket))?;
+    Ok(0)
+}
+
+impl MachineArgs {
+    fn lab(&self, jobs: usize) -> Result<Lab, Error> {
+        let parts = Parts::find(self.data.as_deref())?;
+        let plan = Plan {
+            memory: self.memory << 20,
+            jobs,
+            cpus: self.cpus,
+            max_steps: self.max_steps,
+            timeout: std::time::Duration::from_secs(self.timeout),
+            files: &self.files,
+            environment: &self.environment,
+            program: &self.program,
+        };
+        Ok(Lab::prepare(&parts, &plan)?)
+    }
+}
+
+fn exit_code(outcome: Outcome) -> u8 {
+    match outcome {
+        Outcome::Exited(code) => code as u8,
+        // Como hace una shell.
+        Outcome::Killed(signal) => 128_u8.wrapping_add(signal as u8),
+        Outcome::Deadlock | Outcome::TooLong => FOUND,
+    }
+}
+
+fn warn(report: &Report) {
+    if !report.refused.is_empty() {
+        eprintln!(
+            "dejavu: refused because it cannot be replayed yet: {}",
+            report.refused.join(", ")
+        );
+    }
+}
+
+fn run(arguments: &RunArgs) -> Result<u8, Error> {
+    let lab = arguments.machine.lab(1)?;
+    let Trial { report, output } = lab.run(arguments.seed, arguments.log)?;
+    io::stdout().write_all(&output)?;
+    let mut errors = io::stderr().lock();
+    for line in &report.log {
+        writeln!(errors, "{line}")?;
+    }
+    writeln!(
+        errors,
+        "dejavu: seed {}: {} ({} steps, {} threads, fingerprint {:016x})",
+        arguments.seed, report.outcome, report.steps, report.threads, report.fingerprint
+    )?;
+    drop(errors);
+    warn(&report);
+    Ok(exit_code(report.outcome))
+}
+
+fn look(arguments: &HuntArgs) -> Result<u8, Error> {
+    let start = Instant::now();
+    let seeds = arguments.range.seeds(1000);
+    let jobs = arguments.range.jobs(&seeds);
+    let lab = arguments.machine.lab(jobs)?;
+    let ready = start.elapsed();
+    let Sweep {
+        tried,
+        found: failures,
+    } = sweep(seeds, jobs, arguments.all, |seed| {
+        let trial = lab.try_once(seed, false)?;
+        if trial.report.outcome.is_success() {
+            return Ok(None);
+        }
+        let trial = lab.settle(seed, false, trial)?;
+        Ok((!trial.report.outcome.is_success()).then_some(trial))
+    })?;
+    let spent = start.elapsed().saturating_sub(ready).as_secs_f64();
+    eprintln!(
+        "dejavu: {tried} seeds in {spent:.1} s ({:.0} per second)",
+        tried as f64 / spent.max(0.001)
+    );
+    let Some((seed, first)) = failures.first() else {
+        println!("no seed made it fail");
+        return Ok(0);
+    };
+    // Una semilla que no se repite no le sirve a nadie: se comprueba antes de darla.
+    let again = lab.run(*seed, false)?;
+    io::stdout().write_all(&first.output)?;
+    if failures.len() > 1 || arguments.all {
+        println!("{} of {tried} seeds make it fail", failures.len());
+    }
+    println!("seed {seed} makes it fail: {}", first.report.outcome);
+    if again.report.fingerprint == first.report.fingerprint {
+        println!("replayed, and it failed again step by step");
+    } else {
+        println!(
+            "WARNING: replaying it did not give the same run ({})",
+            again.report.outcome
+        );
+    }
+    warn(&first.report);
+    Ok(FOUND)
+}
+
+fn check(arguments: &CheckArgs) -> Result<u8, Error> {
+    let seeds = arguments.range.seeds(1);
+    let jobs = arguments.range.jobs(&seeds);
+    let lab = arguments.machine.lab(jobs)?;
+    let differences = sweep(seeds, jobs, true, |seed| {
+        let (one, other) = (lab.run(seed, true)?, lab.run(seed, true)?);
+        warn(&one.report);
+        Ok((one.report.fingerprint != other.report.fingerprint).then(|| difference(&one, &other)))
+    })?;
+    for (seed, difference) in &differences.found {
+        println!("seed {seed}: {difference}");
+    }
+    println!(
+        "{} of {} seeds did exactly the same twice",
+        differences.tried - differences.found.len() as u64,
+        differences.tried
+    );
+    Ok(if differences.found.is_empty() {
+        0
+    } else {
+        FOUND
+    })
+}
+
+/// Dónde se separan dos ejecuciones que tenían que ser iguales.
+fn difference(one: &Trial, other: &Trial) -> String {
+    let logs = one.report.log.iter().zip(&other.report.log);
+    match logs.enumerate().find(|(_, (one, other))| one != other) {
+        Some((step, (one, other))) => {
+            format!("the runs part at step {step}:\n  {one}\n  {other}")
+        }
+        None if one.output != other.output => "same steps, different output".to_owned(),
+        None => "one run went on after the other had ended".to_owned(),
+    }
+}

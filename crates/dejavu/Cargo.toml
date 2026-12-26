@@ -1,0 +1,23 @@
+[package]
+name = "dejavu"
+description = "Replays a program exactly from a seed and hunts for the seeds that break it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+dj-core.workspace = true
+mitosis.workspace = true
+mt-protocol.workspace = true
+mt-vm.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
