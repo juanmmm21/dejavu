@@ -1,0 +1,9 @@
+
+# Lo que dejavu añade al kernel de mitosis: números de proceso, nombre y red propios para cada programa.
+CONFIG_PID_NS=y
+CONFIG_UTS_NS=y
+CONFIG_NET_NS=y
+# Leer y escribir la memoria del programa de una vez, y no de ocho en ocho bytes.
+CONFIG_CROSS_MEMORY_ATTACH=y
+# Los contadores de la CPU ya vienen, pero sin ellos no se podría cortar en un punto exacto.
+CONFIG_PERF_EVENTS=y
