@@ -1,4 +1,5 @@
-use crate::{Clock, Profile, Rng, Slice};
+use crate::profile::{Profile, Spent};
+use crate::{Clock, Rng, Slice};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -96,8 +97,7 @@ pub struct World {
     entropy: Rng,
     tickets: u64,
     changes: u64,
-    cuts: u64,
-    calls: u64,
+    spent: Spent,
     /// Prioridad de cada hilo, si esta semilla las usa. Gana la más alta.
     ranks: BTreeMap<ThreadId, u64>,
     /// La próxima prioridad más baja que todas.
@@ -119,8 +119,7 @@ impl World {
             entropy: Rng::new(seed, ENTROPY),
             tickets: 0,
             changes: 0,
-            cuts: 0,
-            calls: 0,
+            spent: Spent::default(),
             ranks: BTreeMap::new(),
             lowest: FIRST_RANK,
         }
@@ -173,12 +172,12 @@ impl World {
     }
 
     pub fn called_system(&mut self) {
-        self.calls += 1;
+        self.spent.call();
     }
 
     /// Le han quitado la CPU a un hilo tras `slice`.
     pub fn cut(&mut self, slice: Slice) {
-        self.cuts += 1;
+        self.spent.cut(slice);
         self.clock
             .advance(Duration::from_nanos(slice.branches + slice.steps));
     }
@@ -285,10 +284,7 @@ impl World {
                     }
                 }
         });
-        someone_else.then(|| {
-            self.profile
-                .slice(&mut self.schedule, self.cuts, self.calls)
-        })
+        someone_else.then(|| self.profile.slice(&mut self.schedule, self.spent))
     }
 
     /// Elige a quién le toca. `yielding`: el que corría ha pedido ceder la CPU.

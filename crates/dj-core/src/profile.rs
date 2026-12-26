@@ -26,14 +26,39 @@ pub struct Slice {
     pub steps: u64,
 }
 
-/// Lo que corre un hilo cuando no se le quiere cortar. No es infinito: podría estar esperando, dando vueltas, a
-/// otro que no tiene la CPU.
-const UNDISTURBED: u64 = 1 << 18;
-const SHORTEST: u64 = 3;
-/// Cortes que se dan de entrada, y cuántas llamadas al sistema pagan uno más. Pasados esos, los trozos se doblan:
+/// Cortes que se dan de entrada, y cuántas llamadas al sistema pagan uno más. Pasados esos son cada vez más raros:
 /// cortar cuesta milisegundos, y un cálculo largo con varios hilos no acabaría nunca.
 const FREE_CUTS: u64 = 32;
 const CALLS_PER_CUT: u64 = 8;
+/// Lo que corre un hilo cuando no se le quiere cortar. Al principio es poco, porque podría estar esperando, dando
+/// vueltas, a otro que no tiene la CPU. Cada pocas veces que llega al final se multiplica por cuatro: quien de
+/// verdad calcula acaba corriendo seguido. En los trozos largos es donde la CPU puede contar de más.
+const PATIENT: u64 = 1 << 18;
+const TRIES: u64 = 4;
+const SHORTEST: u64 = 3;
+
+/// Lo que ha gastado un programa hasta ahora.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spent {
+    calls: u64,
+    cuts: u64,
+    /// Veces que un hilo agotó un trozo de los de no cortar.
+    waits: u64,
+}
+
+impl Spent {
+    pub fn call(&mut self) {
+        self.calls += 1;
+    }
+
+    pub fn cut(&mut self, slice: Slice) {
+        if slice.branches >= PATIENT {
+            self.waits += 1;
+        } else {
+            self.cuts += 1;
+        }
+    }
+}
 
 impl Profile {
     pub fn draw(rng: &mut Rng) -> Self {
@@ -41,7 +66,7 @@ impl Profile {
         Self {
             switch: pick([2, 4, 16, 64]),
             preempt: pick([1, 2, 4, 16]),
-            longest: pick([7, 9, 12, 17]),
+            longest: pick([7, 9, 12, 15]),
             hurry: pick([0, 16, 64, 512]),
             ranks: rng.one_in(2),
         }
@@ -59,19 +84,17 @@ impl Profile {
         rng.one_in(self.hurry)
     }
 
-    /// `cuts` y `calls` son los cortes y las llamadas al sistema que lleva el programa.
-    pub fn slice(&self, rng: &mut Rng, cuts: u64, calls: u64) -> Slice {
-        let stretch = cuts / (FREE_CUTS + calls / CALLS_PER_CUT);
-        if !rng.one_in(self.preempt) {
+    pub fn slice(&self, rng: &mut Rng, spent: Spent) -> Slice {
+        let debt = spent.cuts / (FREE_CUTS + spent.calls / CALLS_PER_CUT);
+        if !rng.one_in(self.preempt << debt.min(20)) {
             return Slice {
-                branches: UNDISTURBED << stretch.min(12),
+                branches: PATIENT << (2 * (spent.waits / TRIES).min(10)),
                 steps: 0,
             };
         }
-        let exponent = SHORTEST + rng.below(self.longest - SHORTEST + 1) + stretch;
-        let size = 1 << exponent.min(30);
+        let exponent = SHORTEST + rng.below(self.longest - SHORTEST + 1);
         Slice {
-            branches: rng.below(size),
+            branches: rng.below(1 << exponent),
             steps: rng.below(12),
         }
     }
@@ -81,28 +104,44 @@ impl Profile {
 mod tests {
     use super::*;
 
+    /// Cortes que hacen falta para que un programa que nunca llama al sistema recorra `branches` saltos.
+    fn cuts_to_run(seed: u64, branches: u64) -> u64 {
+        let mut rng = Rng::new(seed, 0);
+        let profile = Profile::draw(&mut rng);
+        let (mut spent, mut done, mut cuts) = (Spent::default(), 0, 0);
+        while done < branches {
+            let slice = profile.slice(&mut rng, spent);
+            spent.cut(slice);
+            done += slice.branches;
+            cuts += 1;
+        }
+        cuts
+    }
+
     #[test]
     fn long_computations_end() {
         for seed in 0..50 {
-            let mut rng = Rng::new(seed, 0);
-            let profile = Profile::draw(&mut rng);
-            let total: u64 = (0..2000)
-                .map(|cuts| profile.slice(&mut rng, cuts, 0).branches)
-                .sum();
-            assert!(total > 10_000_000_000, "seed {seed}: {total}");
+            let cuts = cuts_to_run(seed, 100_000_000_000);
+            assert!(cuts < 1000, "seed {seed}: {cuts}");
         }
     }
 
     #[test]
     fn calls_pay_for_cuts() {
-        let total = |calls| -> u64 {
+        let cuts = |calls| {
             let mut rng = Rng::new(4, 0);
             let profile = Profile::draw(&mut rng);
-            (0..500)
-                .map(|cuts| profile.slice(&mut rng, cuts, calls).branches)
-                .sum()
+            let mut spent = Spent {
+                calls,
+                ..Spent::default()
+            };
+            for _ in 0..5000 {
+                let slice = profile.slice(&mut rng, spent);
+                spent.cut(slice);
+            }
+            spent.cuts
         };
-        assert!(total(100_000) < total(0) / 10);
+        assert!(cuts(100_000) > 3 * cuts(0));
     }
 
     #[test]
