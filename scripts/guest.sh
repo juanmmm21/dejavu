@@ -11,7 +11,7 @@ revision="$(sed -n 's/^mitosis = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)"
 [[ -r /dev/kvm && -w /dev/kvm ]] || { echo "no access to /dev/kvm" >&2; exit 1; }
 
 mkdir -p images
-version="$revision $(cat guest/config.fragment guest/step-branches.patch | sha256sum)"
+version="$revision $(cat guest/config.fragment guest/*.patch | sha256sum)"
 if [[ "$(cat images/revision 2>/dev/null)" != "$version" ]]; then
     [[ -d "$source_dir" ]] || git clone --quiet https://github.com/juanmmm21/mitosis "$source_dir"
     git -C "$source_dir" fetch --quiet origin
@@ -29,7 +29,9 @@ if [[ "$(cat images/revision 2>/dev/null)" != "$version" ]]; then
     echo "$checksum  $build/$kernel.tar.xz" | sha256sum --check --quiet
     rm -rf "${build:?}/$kernel"
     tar -xf "$build/$kernel.tar.xz" -C "$build"
-    patch --quiet --strip 1 --directory "$build/$kernel" < guest/step-branches.patch
+    for change in guest/*.patch; do
+        patch --quiet --strip 1 --directory "$build/$kernel" < "$change"
+    done
     "$source_dir/guest/kernel/build.sh"
     (cd "$source_dir" && cargo build --quiet --release --locked --package mt-agent --target "$target")
     cp "$source_dir/images/vmlinux" images/vmlinux

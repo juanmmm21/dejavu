@@ -164,6 +164,10 @@ fn everything() -> ExitCode {
         Ok(text) => println!("outside: {text}"),
         Err(error) => println!("outside failed: {error}"),
     }
+    match pipe_number() {
+        Ok(number) => println!("pipe: {number}"),
+        Err(error) => println!("pipe failed: {error}"),
+    }
     println!("took: {:?}", start.elapsed());
     ExitCode::SUCCESS
 }
@@ -187,6 +191,13 @@ fn file_dates() -> std::io::Result<String> {
         "{own:?} {modified:?} {:?} fits: {fits}, kept: {kept}",
         new.created()?
     ))
+}
+
+/// El kernel los reparte de una cuenta que lleva para toda la máquina.
+fn pipe_number() -> std::io::Result<u64> {
+    let (reader, _writer) = std::io::pipe()?;
+    let file = std::fs::File::from(std::os::fd::OwnedFd::from(reader));
+    Ok(std::os::unix::fs::MetadataExt::ino(&file.metadata()?))
 }
 
 fn children_and_sockets() -> std::io::Result<String> {

@@ -1,0 +1,36 @@
+--- a/fs/inode.c
++++ b/fs/inode.c
+@@ -22,6 +22,7 @@
+ #include <linux/rw_hint.h>
+ #include <linux/seq_file.h>
+ #include <linux/debugfs.h>
++#include <linux/pid_namespace.h>
+ #include <trace/events/writeback.h>
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/timestamp.h>
+@@ -1106,10 +1107,23 @@
+ #define LAST_INO_BATCH 1024
+ static DEFINE_PER_CPU(unsigned int, last_ino);
+ 
++/*
++ * Programs in their own pid namespace count apart, so the numbers they see do
++ * not depend on what the rest of the machine does. They start far away from
++ * the others to stay unique.
++ */
++static atomic_t last_namespaced_ino = ATOMIC_INIT(1 << 30);
++
+ unsigned int get_next_ino(void)
+ {
+-	unsigned int *p = &get_cpu_var(last_ino);
+-	unsigned int res = *p;
++	unsigned int *p;
++	unsigned int res;
++
++	if (task_active_pid_ns(current) != &init_pid_ns)
++		return atomic_inc_return(&last_namespaced_ino);
++
++	p = &get_cpu_var(last_ino);
++	res = *p;
+ 
+ #ifdef CONFIG_SMP
+ 	if (unlikely((res & (LAST_INO_BATCH-1)) == 0)) {
