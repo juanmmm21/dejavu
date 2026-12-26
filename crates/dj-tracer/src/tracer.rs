@@ -315,14 +315,16 @@ impl<'a> Tracer<'a> {
         let tid = thread.tid;
         let event = self.runner.run(tid, &mut thread.counter, slice, signal);
         let position = match event.doing("running the program")? {
-            Event::Cut => {
+            Event::Cut(reason) => {
                 if let Some(slice) = slice {
-                    self.world.cut(slice);
+                    self.world.cut(slice, reason);
                 }
                 self.cuts += 1;
                 let registers = dj_sys::registers(tid).doing("reading registers")?;
                 let place = [registers.rip, registers.rsp, registers.rax];
-                self.note(id, &place, || format!("cut at {:#x}", registers.rip));
+                self.note(id, &place, || {
+                    format!("cut at {:#x}, rax = {:#x}", registers.rip, registers.rax)
+                });
                 self.put(id, Position::Program { signal: 0 })?;
                 // Cortarlo para devolverle la CPU no serviría de nada.
                 return Ok(Turn::Yielded);
@@ -446,8 +448,11 @@ impl<'a> Tracer<'a> {
             }
             Plan::Signal => {
                 let turn = self.pass(id, &call, None)?;
+                if turn != Turn::Continue {
+                    return Ok(turn);
+                }
                 self.announce_signals()?;
-                Ok(turn)
+                self.collect_killed(id)
             }
             Plan::Poll(limit) => {
                 let tid = self.thread(id)?.tid;
@@ -1146,6 +1151,45 @@ impl<'a> Tracer<'a> {
         self.world.changed();
         self.announce_signals()?;
         Ok(Turn::Continue)
+    }
+
+    /// `SIGKILL` no espera a que le toque el turno a su víctima: el kernel la empieza a matar en el acto. Se la
+    /// recoge antes de seguir, para que muera siempre en el mismo punto.
+    fn collect_killed(&mut self, killer: ThreadId) -> Result<Turn> {
+        let own = self.threads.get(&killer).map(|thread| thread.process);
+        let candidates: Vec<_> = self
+            .processes
+            .keys()
+            .copied()
+            .filter(|pid| Some(*pid) != own)
+            .collect();
+        for pid in candidates {
+            // Al enterrar a uno, el kernel puede haberse llevado a otros por delante.
+            if !self.processes.contains_key(&pid) || !self.is_dying(pid)? {
+                continue;
+            }
+            let status = self.collect(pid)?;
+            let turn = self.bury(pid, status)?;
+            if turn != Turn::Continue {
+                return Ok(turn);
+            }
+        }
+        Ok(Turn::Continue)
+    }
+
+    fn is_dying(&self, pid: i32) -> Result<bool> {
+        let threads = self.threads.values().filter(|it| it.process == pid);
+        for thread in threads {
+            let doomed = Signals::of(thread.tid)
+                .doing("looking at signals")?
+                .is_doomed();
+            // O ya lo sabe, y ha parado al borde de acabar.
+            let leaving = || dj_sys::wait(thread.tid, true).doing("looking for the dead");
+            if doomed || matches!(leaving()?, Some(Status::Stopped(Stop::Exit))) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Saca de su espera a quien le haya llegado una señal que le importe.

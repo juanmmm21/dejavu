@@ -2,7 +2,7 @@
 
 use crate::instruction::{self, Kind, LONGEST};
 use crate::status;
-use dj_core::Slice;
+use dj_core::{GLANCE, Reason, Slice};
 use dj_sys::{Counter, Doorbell, IdleWatch, Resume, Ring, Status, Stop, SyscallStop};
 use std::io;
 
@@ -13,6 +13,8 @@ const FAR: u64 = 2048;
 /// Cuántas veces lo que se pasaron las últimas paradas se deja para la siguiente. Quedarse corto no estropea nada:
 /// se nota y se repite la ejecución con más margen.
 const CAUTION: u64 = 4;
+/// Instrucciones que se miran para saber si un hilo da vueltas: esos bucles son cortos.
+const LOOP: usize = 64;
 const PAGE: u64 = 4096;
 /// Lo que ocupa la instrucción `syscall`: retroceder eso es volver a hacer la llamada.
 pub const SYSCALL_SIZE: u64 = 2;
@@ -25,8 +27,15 @@ pub enum Event {
     Asleep,
     /// Ha acabado, pero no se irá hasta que lo hagan los demás hilos de su proceso.
     Zombie,
-    /// Ha gastado su trozo.
-    Cut,
+    /// Ha perdido la CPU en un punto exacto.
+    Cut(Reason),
+}
+
+/// Lo que se ve al mirar qué hace un hilo que lleva mucho rato corriendo.
+enum Glance {
+    Spinning,
+    Working,
+    Stopped(Event),
 }
 
 #[derive(Debug)]
@@ -110,87 +119,141 @@ impl<'a> Runner<'a> {
         slice: Option<Slice>,
         signal: i32,
     ) -> io::Result<Event> {
-        let Some(Slice { branches, steps }) = slice else {
+        let Some(slice) = slice else {
             return self.go_awake(tid, Resume::ToSyscall, signal);
         };
-        let (mut left, mut signal) = (branches, signal);
+        // Lo que haya contado de más la CPU solo importa si se acaba cortando.
+        let mut doubtful = false;
+        let mut signal = signal;
+        let mut left = slice.branches;
+        if slice.patient && left > GLANCE {
+            left -= GLANCE;
+            let stop = self.advance(tid, counter, GLANCE, &mut signal, &mut doubtful)?;
+            if let Some(event) = stop {
+                return Ok(event);
+            }
+            match self.look_for_pause(tid)? {
+                Glance::Spinning => {
+                    self.doubtful += u64::from(doubtful);
+                    return Ok(Event::Cut(Reason::Spinning));
+                }
+                Glance::Working => {}
+                Glance::Stopped(event) => return Ok(event),
+            }
+        }
+        let stop = self.advance(tid, counter, left, &mut signal, &mut doubtful)?;
+        if let Some(event) = stop {
+            return Ok(event);
+        }
+        for _ in 0..slice.steps {
+            if let Some(event) = self.step(tid, next_instruction(tid)?, signal)? {
+                return Ok(event);
+            }
+            signal = 0;
+        }
+        self.doubtful += u64::from(doubtful);
+        Ok(Event::Cut(Reason::Spent))
+    }
+
+    /// Lo corre justo `left` saltos, si no pasa nada antes.
+    fn advance(
+        &mut self,
+        tid: i32,
+        counter: &mut Option<Counter>,
+        mut left: u64,
+        signal: &mut i32,
+        doubtful: &mut bool,
+    ) -> io::Result<Option<Event>> {
         let near =
             |runner: &Self| (CAUTION * runner.late).clamp(runner.margin, FAR.max(runner.margin));
-        if branches > near(self) {
+        if left > near(self) {
             let active = match counter.take() {
                 Some(active) => active,
                 None => Counter::new(tid)?,
             };
-            let mut doubtful = false;
             while left > near(self) {
                 // A mitades: cada parada dice cuánto se retrasa la CPU en este código, y cuesta mucho menos que
                 // llegar desde lejos instrucción a instrucción.
                 let margin = (left / 2).min(FAR).max(near(self));
-                let event = self.run_counting(tid, &active, left - margin, signal)?;
+                let event = self.run_counting(tid, &active, left - margin, *signal)?;
                 active.stop()?;
-                if event != Event::Cut {
+                if let Some(event) = event {
                     *counter = Some(active);
-                    return Ok(event);
+                    return Ok(Some(event));
                 }
-                doubtful |= active.is_doubtful()?;
+                *signal = 0;
+                *doubtful |= active.is_doubtful()?;
                 let count = active.count()?;
                 // Justo en el último también es pasarse: pueden haber corrido ya unas instrucciones más.
                 if count >= left {
                     self.missed += 1;
-                    return Ok(Event::Cut);
+                    return Ok(Some(Event::Cut(Reason::Spent)));
                 }
                 let late = count.saturating_sub(left - margin);
                 self.late = late.max(self.late * 3 / 4);
                 left -= count;
-                signal = 0;
             }
-            self.doubtful += u64::from(doubtful);
             // Con un contador, aunque esté parado, cada cambio de hilo sale de la máquina virtual para tocar los
             // registros de la CPU, y ahora vienen cientos de pasos sueltos: cuestan la mitad sin él.
             drop(active);
         }
-        let mut extra = steps;
-        while left > 0 || extra > 0 {
+        while left > 0 {
             let kind = next_instruction(tid)?;
-            if kind == Kind::Syscall {
-                return self.go_awake(tid, Resume::ToSyscall, signal);
+            if let Some(event) = self.step(tid, kind, *signal)? {
+                return Ok(Some(event));
             }
-            let event = self.go_awake(tid, Resume::Step, signal)?;
-            if event != Event::Stopped(Stop::Signal(libc::SIGTRAP)) {
-                return Ok(event);
-            }
-            signal = 0;
-            if left == 0 {
-                extra -= 1;
-            } else if kind == Kind::ConditionalBranch {
-                left -= 1;
-            }
+            *signal = 0;
+            left -= u64::from(kind == Kind::ConditionalBranch);
         }
-        Ok(Event::Cut)
+        Ok(None)
     }
 
-    /// Como `watch`, pero lo para cuando el contador avisa.
+    /// Una instrucción. Si es una llamada al sistema, para al entrar en ella, como corriendo seguido.
+    fn step(&self, tid: i32, kind: Kind, signal: i32) -> io::Result<Option<Event>> {
+        if kind == Kind::Syscall {
+            return self.go_awake(tid, Resume::ToSyscall, signal).map(Some);
+        }
+        let event = self.go_awake(tid, Resume::Step, signal)?;
+        Ok((event != Event::Stopped(Stop::Signal(libc::SIGTRAP))).then_some(event))
+    }
+
+    fn look_for_pause(&self, tid: i32) -> io::Result<Glance> {
+        for _ in 0..LOOP {
+            let kind = next_instruction(tid)?;
+            if kind == Kind::Pause {
+                return Ok(Glance::Spinning);
+            }
+            if let Some(event) = self.step(tid, kind, 0)? {
+                return Ok(Glance::Stopped(event));
+            }
+        }
+        Ok(Glance::Working)
+    }
+
+    /// Como `watch`, pero lo para cuando el contador avisa. `None` si fue eso.
     fn run_counting(
         &self,
         tid: i32,
         counter: &Counter,
         period: u64,
         signal: i32,
-    ) -> io::Result<Event> {
+    ) -> io::Result<Option<Event>> {
         self.doorbell.clear()?;
         counter.start(period)?;
         dj_sys::resume(tid, Resume::ToSyscall, signal)?;
         let mut asked = false;
         loop {
             match dj_sys::wait(tid, false)? {
-                Some(Status::Stopped(Stop::Requested)) if asked => return Ok(Event::Cut),
+                Some(Status::Stopped(Stop::Requested)) if asked => return Ok(None),
                 Some(Status::Stopped(Stop::Requested)) => {
                     dj_sys::resume(tid, Resume::ToSyscall, 0)?;
                     continue;
                 }
-                Some(Status::Stopped(Stop::Syscall)) if asked => return self.absorb_request(tid),
-                Some(Status::Stopped(stop)) => return Ok(Event::Stopped(stop)),
-                Some(status) => return Ok(Event::Gone(status)),
+                Some(Status::Stopped(Stop::Syscall)) if asked => {
+                    return self.absorb_request(tid).map(Some);
+                }
+                Some(Status::Stopped(stop)) => return Ok(Some(Event::Stopped(stop))),
+                Some(status) => return Ok(Some(Event::Gone(status))),
                 None => {}
             }
             let ring = self.doorbell.wait()?;

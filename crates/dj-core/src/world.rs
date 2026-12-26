@@ -1,5 +1,5 @@
 use crate::profile::{Profile, Spent};
-use crate::{Clock, Rng, Slice};
+use crate::{Clock, GLANCE, Reason, Rng, Slice};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -176,10 +176,14 @@ impl World {
     }
 
     /// Le han quitado la CPU a un hilo tras `slice`.
-    pub fn cut(&mut self, slice: Slice) {
-        self.spent.cut(slice);
+    pub fn cut(&mut self, slice: Slice, reason: Reason) {
+        self.spent.cut(slice, reason);
+        let branches = match reason {
+            Reason::Spinning => GLANCE,
+            Reason::Spent => slice.branches,
+        };
         self.clock
-            .advance(Duration::from_nanos(slice.branches + slice.steps));
+            .advance(Duration::from_nanos(branches + slice.steps));
     }
 
     pub fn wait(&mut self, id: ThreadId, wait: Wait) {
@@ -507,7 +511,9 @@ mod tests {
                 3 => world.wait(id, Wait::Retry { until: Some(until) }),
                 4 => world.changed(),
                 5 => drop(world.read_clock()),
-                6 => slice.into_iter().for_each(|slice| world.cut(slice)),
+                6 => slice
+                    .into_iter()
+                    .for_each(|slice| world.cut(slice, Reason::Spent)),
                 _ => world.interrupt(u32::from(action / 8) % 4),
             }
         }

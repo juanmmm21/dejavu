@@ -62,6 +62,11 @@ impl Signals {
         self.caught >> (signal - 1) & 1 != 0
     }
 
+    /// Si ya lo han matado y aún no lo sabe.
+    pub fn is_doomed(self) -> bool {
+        (self.own | self.shared) >> (libc::SIGKILL - 1) & 1 != 0
+    }
+
     /// Si al hilo le espera una señal que lo sacaría de una llamada: suya, y si no del proceso entero.
     pub fn is_due(self) -> (bool, bool) {
         let matters = !self.blocked & (self.caught | !(self.ignored | HARMLESS));
@@ -93,6 +98,16 @@ mod tests {
         let listening = Signals::parse(&text(child));
         assert_eq!(listening.is_due(), (false, true));
         assert!(listening.catches(libc::SIGCHLD));
+    }
+
+    #[test]
+    fn only_a_kill_dooms() {
+        let with = |signal: i32| Signals {
+            own: 1 << (signal - 1),
+            ..Signals::default()
+        };
+        assert!(with(libc::SIGKILL).is_doomed());
+        assert!(!with(libc::SIGTERM).is_doomed());
     }
 
     #[test]

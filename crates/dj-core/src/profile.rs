@@ -24,16 +24,29 @@ pub struct Slice {
     pub branches: u64,
     /// Instrucciones sueltas después, para poder caer también entre dos saltos.
     pub steps: u64,
+    /// Si no se le quería cortar. Solo pierde la CPU antes de `branches` si a los [`GLANCE`] saltos se ve que está
+    /// esperando a otro sin soltarla.
+    pub patient: bool,
 }
+
+/// Por qué se le ha quitado la CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Spent,
+    Spinning,
+}
+
+/// Cuándo se mira si un hilo espera dando vueltas.
+pub const GLANCE: u64 = 1 << 16;
 
 /// Cortes que se dan de entrada, y cuántas llamadas al sistema pagan uno más. Pasados esos son cada vez más raros:
 /// cortar cuesta milisegundos, y un cálculo largo con varios hilos no acabaría nunca.
 const FREE_CUTS: u64 = 32;
 const CALLS_PER_CUT: u64 = 8;
-/// Lo que corre un hilo cuando no se le quiere cortar. Al principio es poco, porque podría estar esperando, dando
-/// vueltas, a otro que no tiene la CPU. Cada pocas veces que llega al final se multiplica por cuatro: quien de
-/// verdad calcula acaba corriendo seguido. En los trozos largos es donde la CPU puede contar de más.
-const PATIENT: u64 = 1 << 18;
+/// Lo que corre un hilo cuando no se le quiere cortar, por si espera a otro de una forma que no se reconoce. Cada
+/// pocas veces que llega al final se multiplica por cuatro: quien de verdad calcula acaba corriendo seguido. En los
+/// trozos largos es donde la CPU puede contar de más, pero si no acaban en corte da igual.
+const PATIENT: u64 = 1 << 27;
 const TRIES: u64 = 4;
 const SHORTEST: u64 = 3;
 
@@ -51,11 +64,11 @@ impl Spent {
         self.calls += 1;
     }
 
-    pub fn cut(&mut self, slice: Slice) {
-        if slice.branches >= PATIENT {
-            self.waits += 1;
-        } else {
-            self.cuts += 1;
+    pub fn cut(&mut self, slice: Slice, reason: Reason) {
+        match reason {
+            Reason::Spinning => {}
+            Reason::Spent if slice.patient => self.waits += 1,
+            Reason::Spent => self.cuts += 1,
         }
     }
 }
@@ -90,12 +103,14 @@ impl Profile {
             return Slice {
                 branches: PATIENT << (2 * (spent.waits / TRIES).min(10)),
                 steps: 0,
+                patient: true,
             };
         }
         let exponent = SHORTEST + rng.below(self.longest - SHORTEST + 1);
         Slice {
             branches: rng.below(1 << exponent),
             steps: rng.below(12),
+            patient: false,
         }
     }
 }
@@ -111,7 +126,7 @@ mod tests {
         let (mut spent, mut done, mut cuts) = (Spent::default(), 0, 0);
         while done < branches {
             let slice = profile.slice(&mut rng, spent);
-            spent.cut(slice);
+            spent.cut(slice, Reason::Spent);
             done += slice.branches;
             cuts += 1;
         }
@@ -137,7 +152,7 @@ mod tests {
             };
             for _ in 0..5000 {
                 let slice = profile.slice(&mut rng, spent);
-                spent.cut(slice);
+                spent.cut(slice, Reason::Spent);
             }
             spent.cuts
         };

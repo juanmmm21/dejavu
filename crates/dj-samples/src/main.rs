@@ -176,9 +176,12 @@ fn children_and_sockets() -> std::io::Result<String> {
     let mut quiet = UnansweredSocket::open()?;
     let waited = quiet.wait();
     let own = std::env::current_exe()?;
+    let mut victim = Command::new(&own).arg("forever").spawn()?;
+    victim.kill()?;
+    let killed = victim.wait()?;
     let child = Command::new(own).arg("bank").output()?;
     Ok(format!(
-        "{answers:?} {waited:?} {}",
+        "{answers:?} {waited:?} {killed} {}",
         String::from_utf8_lossy(&child.stdout).trim()
     ))
 }

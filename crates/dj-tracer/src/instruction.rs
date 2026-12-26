@@ -10,6 +10,8 @@ pub enum Kind {
     ConditionalBranch,
     /// Leer el contador de ciclos; con el número de procesador si es `true`.
     ReadCycles(bool),
+    /// Lo que se pone en los bucles que esperan a otro hilo sin soltar la CPU.
+    Pause,
     Other,
 }
 
@@ -20,6 +22,7 @@ pub fn kind(code: &[u8]) -> Kind {
         [0x0f, 0x05, ..] => Kind::Syscall,
         [0x0f, 0x31, ..] => Kind::ReadCycles(false),
         [0x0f, 0x01, 0xf9, ..] => Kind::ReadCycles(true),
+        [0x90, ..] if code[..start].contains(&0xf3) => Kind::Pause,
         [0x70..=0x7f | 0xe0..=0xe3, ..] | [0x0f, 0x80..=0x8f, ..] => Kind::ConditionalBranch,
         _ => Kind::Other,
     }
@@ -46,6 +49,8 @@ mod tests {
             (&[0x0f, 0x31], Kind::ReadCycles(false)),
             (&[0x0f, 0x01, 0xf9], Kind::ReadCycles(true)),
             (&[0xf0, 0x48, 0x0f, 0xb1, 0x0f], Kind::Other),
+            (&[0xf3, 0x90], Kind::Pause),
+            (&[0x90], Kind::Other),
             (&[0x48], Kind::Other),
             (&[], Kind::Other),
         ] {

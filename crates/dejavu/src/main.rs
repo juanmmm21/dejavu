@@ -308,6 +308,12 @@ fn difference(one: &Trial, other: &Trial) -> String {
             format!("the runs part at step {step}:\n  {one}\n  {other}")
         }
         None if one.output != other.output => "same steps, different output".to_owned(),
-        None => "one run went on after the other had ended".to_owned(),
+        None if one.report.log.len() != other.report.log.len() => {
+            "one run went on after the other had ended".to_owned()
+        }
+        None => format!(
+            "the runs part after the first {} steps, the ones that are kept",
+            one.report.log.len()
+        ),
     }
 }
