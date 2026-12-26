@@ -3,6 +3,7 @@
 use crate::calls::{self, Call, Limit, Plan};
 use crate::instruction::Kind;
 use crate::memory_map::shared_key;
+use crate::ports::Ports;
 use crate::runner::{Event, Runner, SYSCALL_SIZE, next_instruction};
 use crate::stage::Gate;
 use crate::status::Signals;
@@ -125,6 +126,7 @@ pub struct Tracer<'a> {
     memories: u64,
     fingerprint: Fingerprint,
     file_times: FileTimes,
+    ports: Ports,
     steps: u64,
     cuts: u64,
     refused: BTreeSet<String>,
@@ -156,6 +158,7 @@ impl<'a> Tracer<'a> {
             memories: 0,
             fingerprint: Fingerprint::default(),
             file_times: FileTimes::default(),
+            ports: Ports::new(),
             steps: 0,
             cuts: 0,
             refused: BTreeSet::new(),
@@ -730,6 +733,9 @@ impl<'a> Tracer<'a> {
         let now = self.world.clock().realtime();
         if let Some(date) = self.file_times.open(now) {
             dj_sys::set_kernel_clock(date).doing("dating files")?;
+        }
+        if calls::may_take_a_port(call) {
+            self.ports.offer().doing("choosing a port")?;
         }
         let mut event = self
             .runner

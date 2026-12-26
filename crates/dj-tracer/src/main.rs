@@ -6,6 +6,7 @@
 mod calls;
 mod instruction;
 mod memory_map;
+mod ports;
 mod runner;
 mod stage;
 mod status;

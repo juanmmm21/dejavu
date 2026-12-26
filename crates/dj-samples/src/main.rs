@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -200,6 +200,7 @@ fn children_and_sockets() -> std::io::Result<String> {
     server
         .join()
         .map_err(|_| std::io::Error::other("the server panicked"))??;
+    let ports = chosen_ports()?;
     let mut quiet = UnansweredSocket::open()?;
     let waited = quiet.wait();
     let own = std::env::current_exe()?;
@@ -208,9 +209,26 @@ fn children_and_sockets() -> std::io::Result<String> {
     let killed = victim.wait()?;
     let child = Command::new(own).arg("bank").output()?;
     Ok(format!(
-        "{answers:?} {waited:?} {killed} {}",
+        "{answers:?} ports {ports:?} {waited:?} {killed} {}",
         String::from_utf8_lossy(&child.stdout).trim()
     ))
+}
+
+/// Los que elige el sistema: al escuchar, al conectarse y al enviar sin más.
+fn chosen_ports() -> std::io::Result<[u16; 4]> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let stream = TcpStream::connect(listener.local_addr()?)?;
+    let [one, other] = [
+        UdpSocket::bind(("127.0.0.1", 0))?,
+        UdpSocket::bind(("127.0.0.1", 0))?,
+    ];
+    one.send_to(b"hello", other.local_addr()?)?;
+    Ok([
+        listener.local_addr()?.port(),
+        stream.local_addr()?.port(),
+        one.local_addr()?.port(),
+        other.local_addr()?.port(),
+    ])
 }
 
 /// Un socket al que nadie escribe, con un tope puesto en él y no en la llamada.

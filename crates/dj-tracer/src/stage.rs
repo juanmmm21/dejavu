@@ -49,6 +49,9 @@ pub fn prepare(settings: &Settings, world: &mut World) -> io::Result<Stage> {
     dj_sys::make_mounts_private()?;
     dj_sys::set_hostname(HOSTNAME)?;
     dj_sys::bring_loopback_up()?;
+    dj_sys::acknowledge_at_once()?;
+    // Junta trozos pequeños si el anterior sigue de camino, y eso también depende del momento.
+    fs::write("/proc/sys/net/ipv4/tcp_autocorking", "0")?;
     furnish(root, world)?;
     start_init(root)?;
 

@@ -172,7 +172,7 @@ pub fn socket_timeout(pid: i32, fd: i32, sending: bool) -> io::Result<Option<Dur
 /// Pone en hora el reloj del kernel, que pasa a ser el de las fechas de los ficheros.
 pub fn set_kernel_clock(date: Duration) -> io::Result<()> {
     let date = libc::timespec {
-        tv_sec: date.as_secs() as libc::time_t,
+        tv_sec: date.as_secs() as _,
         tv_nsec: date.subsec_nanos().into(),
     };
     // SAFETY: solo lee una estructura nuestra.

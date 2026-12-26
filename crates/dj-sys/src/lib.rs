@@ -3,6 +3,7 @@
 mod counter;
 mod memory;
 mod process;
+mod route;
 mod signals;
 mod trace;
 
@@ -13,6 +14,7 @@ pub use process::{
     prepare_to_be_traced, rejoin_own_processes, set_hostname, set_kernel_clock, socket_timeout,
     take_priority, unshare,
 };
+pub use route::acknowledge_at_once;
 pub use signals::{Doorbell, IdleWatch, Ring};
 pub use trace::{
     Registers, Resume, Status, Stop, SyscallStop, event_message, fault_address, interrupt,

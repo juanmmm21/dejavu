@@ -142,6 +142,17 @@ pub fn plan(call: &Call) -> Plan {
     }
 }
 
+/// Si el kernel puede tener que elegir un puerto para el socket.
+pub fn may_take_a_port(call: &Call) -> bool {
+    match call.number() {
+        libc::SYS_bind | libc::SYS_connect | libc::SYS_listen => true,
+        // Sin destino, el socket ya está conectado y tiene el suyo.
+        libc::SYS_sendto => call.argument(4) != 0,
+        libc::SYS_sendmsg | libc::SYS_sendmmsg => true,
+        _ => false,
+    }
+}
+
 /// Dónde deja la llamada las fechas de un fichero: la dirección de cada una, y cuántos bytes ocupan los nanosegundos.
 pub fn dates(call: &Call) -> ([u64; 4], usize) {
     let (place, offsets, size) = match call.number() {
