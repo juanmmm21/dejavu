@@ -31,7 +31,9 @@ El camino 3, **dentro de una máquina de mitosis**. El programa no se toca ni se
 
 - **Hilos**: los `futex` se atienden en el trazador, sin llegar al kernel. A quién se despierta lo dice la semilla.
 - **Llamadas que esperan**: se hacen, y si el hilo se duerme se cortan, se rebobinan y se repiten cuando algo cambia.
-- **Hora**: un reloj virtual que empieza siempre el 1 de enero de 2026. Avanza con lo que se ejecuta y salta hasta la
+- **Hora**: un reloj virtual que empieza el 1 de enero de 2026, o el día que diga `--date`, que no cambia ninguna decisión de la
+  semilla. Con un reloj anterior al propio programa fallan pruebas que en un ordenador normal no fallarían: la ronda usa el
+  día del último commit. Avanza con lo que se ejecuta y salta hasta la
   próxima espera cuando nadie puede correr: dormir un minuto no cuesta nada. El kernel arranca sin vDSO, y leer el
   contador de ciclos de la CPU se intercepta.
 - **Azar**: `getrandom`, `/dev/urandom` y los bytes que el kernel da a cada programa al nacer.

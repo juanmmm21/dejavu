@@ -146,7 +146,9 @@ dejavu check --seeds 5 -- target/debug/deps/my_tests-0123456789abcdef
 dejavu hunt --seeds 5000 -- target/debug/deps/my_tests-0123456789abcdef
 ```
 
-Useful options: `--with PATH` copies a file or directory, `-e NAME=value` sets a variable, `--cpus` changes how many processors the program believes it has, `--memory` sets the memory of each machine and `--jobs` how many run at once.
+Useful options: `--with PATH` copies a file or directory, `-e NAME=value` sets a variable, `--date YYYY-MM-DD` sets the day on which the program starts, `--cpus` changes how many processors the program believes it has, `--memory` sets the memory of each machine and `--jobs` how many run at once.
+
+The clock starts on 1 January 2026 unless `--date` says otherwise. Give it a later day if the program takes for granted that some date has already passed: a test with data from last month fails with every seed if its clock is behind. The day does not change what a seed decides.
 
 To go on hunting for a while, `--limit SECONDS` tries as many seeds as fit in that time and skips the ones that are too slow.
 
@@ -165,7 +167,7 @@ FAILED   notes.lib.notes with seed 122
 repeat it with: dejavu run --seed 122 ...
 ```
 
-It builds the tests in its own directory and remembers the last seed of each one, so every patrol tries new ones. A test program that is too slow to run whole is split, and its tests go one by one from then on. A test that fails with every seed is not reported as a bug, because the machine probably lacks something it needs. It exits with 1 only for failures that repeat, which makes it easy to run from a timer.
+It builds the tests in its own directory and remembers the last seed of each one, so every patrol tries new ones. The clock starts on the day of the last commit. A test program that is too slow to run whole is split, and its tests go one by one from then on. A test that fails with every seed is not reported as a bug, because the machine probably lacks something it needs. It exits with 1 only for failures that repeat, which makes it easy to run from a timer.
 
 ## Repository layout
 
