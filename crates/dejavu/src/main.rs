@@ -1,6 +1,7 @@
 mod lab;
 mod pack;
 mod seeds;
+mod way_out;
 
 use clap::{Args, Parser, Subcommand};
 use dj_core::{Outcome, Report};
@@ -14,6 +15,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use way_out::{WayOut, last_way_out};
 
 /// Fallo de dejavu y no del programa que se prueba, como hace Docker.
 const OWN_FAILURE: u8 = 125;
@@ -37,6 +39,8 @@ enum Command {
     Hunt(HuntArgs),
     /// Freeze a seed after some steps, try many futures from there and count how many fail
     Futures(FuturesArgs),
+    /// Find the last step of a failing seed from which some future still ends well
+    LastChance(LastChanceArgs),
     /// Run the program twice with each seed and compare every step
     Check(CheckArgs),
     /// Proceso de una máquina: lo lanza el supervisor de mitosis.
@@ -155,6 +159,21 @@ struct FuturesArgs {
 }
 
 #[derive(Args)]
+struct LastChanceArgs {
+    /// Seed that makes the program fail
+    #[arg(long)]
+    seed: u64,
+    /// Give a step up for lost when this many futures from it fail
+    #[arg(long, value_name = "COUNT", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
+    futures: u64,
+    /// Machines at the same time
+    #[arg(long, default_value_t = default_jobs())]
+    jobs: usize,
+    #[command(flatten)]
+    machine: MachineArgs,
+}
+
+#[derive(Args)]
 struct CheckArgs {
     /// If two runs differ, show this many of the steps they shared before
     #[arg(long, default_value_t = 0)]
@@ -197,6 +216,7 @@ fn main() -> ExitCode {
         Command::Run(arguments) => run(&arguments),
         Command::Hunt(arguments) => look(&arguments),
         Command::Futures(arguments) => futures(&arguments),
+        Command::LastChance(arguments) => last_chance(&arguments),
         Command::Check(arguments) => check(&arguments),
         Command::Machine => machine(),
     };
@@ -443,6 +463,121 @@ fn futures(arguments: &FuturesArgs) -> Result<u8, Error> {
     }
     warn(&again.report);
     Ok(FOUND)
+}
+
+/// Un futuro que acaba bien.
+#[derive(Clone, Copy, Debug)]
+struct Rescue {
+    future: u64,
+    fingerprint: u64,
+}
+
+fn last_chance(arguments: &LastChanceArgs) -> Result<u8, Error> {
+    let seed = arguments.seed;
+    let futures = 0..arguments.futures;
+    let jobs = useful_jobs(arguments.jobs, &futures);
+    let lab = arguments.machine.lab(jobs, 1)?;
+    let failed = lab.run(Origin::Start { seed, log: false })?.report;
+    warn(&failed);
+    if failed.outcome.is_success() {
+        println!("seed {seed} does not make it fail");
+        return Ok(0);
+    }
+    let start = Instant::now();
+    let mut probes = 0;
+    let found = last_way_out(failed.steps, |step| {
+        probes += 1;
+        rescue(&lab, seed, step, futures.clone(), jobs)
+    })?;
+    eprintln!(
+        "dejavu: {probes} steps looked at in {:.1} s",
+        start.elapsed().as_secs_f64()
+    );
+    println!(
+        "seed {seed} makes it fail: {} ({} steps)",
+        failed.outcome, failed.steps
+    );
+    let Some(WayOut { step, proof }) = found else {
+        println!("no future ends well, not even from the start");
+        return Ok(FOUND);
+    };
+    let Rescue {
+        future,
+        fingerprint,
+    } = proof;
+    println!("the last chance is step {step}: from there, future {future} ends well");
+    if step + 1 < failed.steps {
+        println!(
+            "from step {} on, none was found: {} futures tried from each step looked at",
+            step + 1,
+            arguments.futures
+        );
+    }
+    let moment = freeze(&lab, seed, false, step)?;
+    let again = lab.run(Origin::Moment {
+        moment: &moment,
+        future: Some(future),
+    })?;
+    if again.report.fingerprint == fingerprint {
+        println!(
+            "replayed with --seed {seed} --at {step} --future {future}, and it ended well again step by step"
+        );
+    } else {
+        println!(
+            "WARNING: replaying it did not give the same run ({})",
+            again.report.outcome
+        );
+    }
+    Ok(FOUND)
+}
+
+/// El primer futuro de ese paso que acaba bien, si hay alguno. Va contando lo que ve, porque puede tardar.
+fn rescue(
+    lab: &Lab,
+    seed: u64,
+    step: u64,
+    futures: Range<u64>,
+    jobs: usize,
+) -> Result<Option<Rescue>, Error> {
+    let moment = freeze(lab, seed, false, step)?;
+    let unfinished = AtomicU64::new(0);
+    let Sweep { tried, found } = sweep(futures, jobs, false, None, |future| {
+        // Aquí hay que estar seguro de los dos finales: uno salva el paso y el otro ayuda a darlo por perdido.
+        let result = lab.run(Origin::Moment {
+            moment: &moment,
+            future: Some(future),
+        });
+        match result {
+            Err(LabError::TooSlow(_)) => {
+                unfinished.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            }
+            result => {
+                let report = result?.report;
+                Ok(report.outcome.is_success().then_some(report.fingerprint))
+            }
+        }
+    })?;
+    let unfinished = unfinished.into_inner();
+    if let Some((future, fingerprint)) = found.first().copied() {
+        eprintln!("dejavu: step {step}: future {future} ends well");
+        return Ok(Some(Rescue {
+            future,
+            fingerprint,
+        }));
+    }
+    if unfinished == tried {
+        return Err(LabError::TooSlow(seed).into());
+    }
+    let finished = tried - unfinished;
+    if unfinished > 0 {
+        eprintln!(
+            "dejavu: step {step}: all {finished} futures fail, and {unfinished} more did not finish in time"
+        );
+    } else {
+        eprintln!("dejavu: step {step}: all {finished} futures fail");
+    }
+    Ok(None)
 }
 
 /// Cuántas veces sale cada final, del más corriente al más raro.
