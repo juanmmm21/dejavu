@@ -2,6 +2,7 @@
 
 use crate::instruction::{self, Kind, LONGEST};
 use crate::status;
+use crate::watch::Walk;
 use dj_core::{GLANCE, Reason, Slice};
 use dj_sys::{Counter, Doorbell, IdleWatch, Resume, Ring, Status, Stop, SyscallStop};
 use std::io;
@@ -37,6 +38,13 @@ pub enum Event {
 enum Glance {
     Spinning,
     Working,
+    Stopped(Event),
+}
+
+/// Cómo acaba lo que se sigue instrucción a instrucción.
+enum Walked {
+    /// Lleva estos saltos y puede seguir.
+    Branches(u64),
     Stopped(Event),
 }
 
@@ -129,17 +137,28 @@ impl<'a> Runner<'a> {
         counter: &mut Option<Counter>,
         slice: Option<Slice>,
         signal: i32,
+        mut walk: Option<&mut Walk>,
     ) -> io::Result<Event> {
+        let mut signal = signal;
+        // Lo que se siga una a una se descuenta: el corte cae en el mismo sitio.
+        let mut walked = 0;
+        if let Some(walk) = &mut walk {
+            let most = slice.map_or(u64::MAX, |slice| slice.branches);
+            match self.walk(tid, walk, most, &mut signal)? {
+                Walked::Branches(branches) => walked = branches,
+                Walked::Stopped(event) => return Ok(event),
+            }
+        }
         let Some(slice) = slice else {
             return self.go_awake(tid, Resume::ToSyscall, signal);
         };
         // Lo que haya contado de más la CPU solo importa si se acaba cortando.
         let mut doubtful = false;
-        let mut signal = signal;
         let mut left = slice.branches;
         let mut next = GLANCE;
         while slice.patient && left > next {
-            let stop = self.advance(tid, counter, next, &mut signal, &mut doubtful)?;
+            let ahead = next.saturating_sub(std::mem::take(&mut walked));
+            let stop = self.advance(tid, counter, ahead, &mut signal, &mut doubtful)?;
             if let Some(event) = stop {
                 return Ok(event);
             }
@@ -153,18 +172,40 @@ impl<'a> Runner<'a> {
             left -= next;
             next *= RARER;
         }
+        left = left.saturating_sub(walked);
         let stop = self.advance(tid, counter, left, &mut signal, &mut doubtful)?;
         if let Some(event) = stop {
             return Ok(event);
         }
         for _ in 0..slice.steps {
-            if let Some(event) = self.step(tid, next_instruction(tid)?, signal)? {
+            let address = dj_sys::registers(tid)?.rip;
+            if let Some(walk) = &mut walk {
+                walk.visit(address);
+            }
+            if let Some(event) = self.step(tid, instruction_at(tid, address), signal)? {
                 return Ok(event);
             }
             signal = 0;
         }
         self.doubtful += u64::from(doubtful);
         Ok(Event::Cut(Reason::Spent))
+    }
+
+    /// Una a una, hasta que acabe `most` saltos o `walk` se canse. Llega justo hasta el último salto, como `advance`.
+    fn walk(&self, tid: i32, walk: &mut Walk, most: u64, signal: &mut i32) -> io::Result<Walked> {
+        let mut branches = 0;
+        while branches < most {
+            let address = dj_sys::registers(tid)?.rip;
+            if !walk.visit(address) {
+                break;
+            }
+            let kind = instruction_at(tid, address);
+            if let Some(event) = self.step(tid, kind, std::mem::take(signal))? {
+                return Ok(Walked::Stopped(event));
+            }
+            branches += u64::from(kind == Kind::ConditionalBranch);
+        }
+        Ok(Walked::Branches(branches))
     }
 
     /// Lo corre justo `left` saltos, si no pasa nada antes.

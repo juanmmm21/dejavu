@@ -13,6 +13,7 @@ mod service;
 mod stage;
 mod status;
 mod tracer;
+mod watch;
 
 use dj_core::{FileTimes, Order, Outcome, Report, Request, Settings, World};
 use stage::Stage;

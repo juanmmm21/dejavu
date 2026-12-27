@@ -8,9 +8,10 @@ use crate::proc_files::{self, Owner};
 use crate::runner::{Event, Runner, SYSCALL_SIZE, next_instruction};
 use crate::stage::Gate;
 use crate::status::{self, Signals};
+use crate::watch::Watch;
 use dj_core::{
-    FileTimes, Fingerprint, FutexKey, MONOTONIC_START, Next, Order, Outcome, REALTIME_START,
-    Report, Settings, ThreadId, Wait, Wake, World,
+    Act, FileTimes, Fingerprint, FutexKey, MONOTONIC_START, Next, Order, Outcome, REALTIME_START,
+    Report, Settings, Sight, Slice, Stance, ThreadId, Wait, Wake, World,
 };
 use dj_sys::{Counter, Doorbell, Resume, Status, Stop, SyscallStop};
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,12 +101,18 @@ struct Thread {
     counter: Option<Counter>,
     /// Donde el kernel escribe un cero cuando el hilo acaba, y avisa a quien lo mire.
     clear_on_exit: u64,
+    /// Aún tiene que salir de la llamada que lo creó, o que cambió de programa.
+    newborn: bool,
+    /// El último turno que tuvo.
+    ran: u64,
 }
 
 #[derive(Debug)]
 struct Process {
     /// Cambia al ejecutar otro programa, y la comparte quien comparta la memoria.
     memory: u64,
+    /// El hilo con el que empezó.
+    first: ThreadId,
     threads: BTreeSet<ThreadId>,
     /// Quien le ha prestado la memoria.
     lender: Option<ThreadId>,
@@ -143,6 +150,9 @@ pub struct Tracer<'a> {
     /// El de la llamada en marcha: si se ejecuta, la ruta que se pidió ya no está en memoria.
     launching: Option<String>,
     log: Vec<String>,
+    watch: Option<Watch>,
+    /// El último hilo que recibió una señal, y cuál, si se está mirando.
+    struck: Option<(i32, Sight)>,
     /// El último turno acabó soltando la CPU.
     yielding: bool,
     /// Ya se le ha dado tiempo al kernel y nadie ha avanzado desde entonces.
@@ -180,6 +190,8 @@ impl<'a> Tracer<'a> {
             present: BTreeSet::new(),
             launching: None,
             log: Vec::new(),
+            watch: None,
+            struck: None,
             yielding: false,
             last_chance: false,
             never_started: None,
@@ -218,6 +230,12 @@ impl<'a> Tracer<'a> {
         if let Some(outcome) = self.never_started {
             return Ok(outcome);
         }
+        let outcome = self.advance(pause_at)?;
+        self.watch_the_end(outcome)?;
+        Ok(outcome)
+    }
+
+    fn advance(&mut self, pause_at: Option<u64>) -> Result<Outcome> {
         loop {
             if pause_at.is_some_and(|step| self.steps >= step) {
                 return Ok(Outcome::Paused);
@@ -236,7 +254,15 @@ impl<'a> Tracer<'a> {
                 self.world.changed();
                 continue;
             };
-            match self.turn(id, wake)? {
+            if let Some(thread) = self.threads.get_mut(&id) {
+                thread.ran = self.steps;
+            }
+            if let Some(watch) = &mut self.watch {
+                watch.begin(self.steps, id);
+            }
+            let turn = self.turn(id, wake)?;
+            self.watch_the_turn(id)?;
+            match turn {
                 Turn::Continue => self.yielding = false,
                 Turn::Yielded => self.yielding = true,
                 Turn::Finished(outcome) => return Ok(outcome),
@@ -251,9 +277,98 @@ impl<'a> Tracer<'a> {
         if let Some(future) = order.future {
             self.world.branch(future);
         }
+        if let Some(turns) = order.watch {
+            self.watch = Some(Watch::new(turns));
+            let before = self.look_at_everyone()?;
+            if let Some(watch) = &mut self.watch {
+                watch.trace.before = before;
+            }
+        }
         self.runner
             .start_over(order.margin)
             .doing("watching the processor")
+    }
+
+    /// Dónde está un hilo parado, si se está mirando y sigue vivo.
+    fn look_at(&mut self, id: ThreadId) -> Result<Option<Sight>> {
+        let (Some(watch), Some(thread)) = (&mut self.watch, self.threads.get(&id)) else {
+            return Ok(None);
+        };
+        let in_a_call = |call: &Call| {
+            let mut registers = call.registers;
+            // Ya ha pasado de la instrucción que la hace.
+            registers.rip -= SYSCALL_SIZE;
+            (calls::name(call.number()), registers)
+        };
+        let (stance, registers) = match &thread.position {
+            Position::Program { .. } => {
+                let registers = dj_sys::registers(thread.tid).doing("reading registers")?;
+                (Stance::Running, registers)
+            }
+            Position::Asking(call) => {
+                let (name, registers) = in_a_call(call);
+                (Stance::Asking(name), registers)
+            }
+            Position::Waiting { call, .. }
+            | Position::Again { call, .. }
+            | Position::Lending(call) => {
+                let (name, registers) = in_a_call(call);
+                (Stance::Waiting(name), registers)
+            }
+        };
+        let place = watch
+            .place(thread.tid, &self.settings.root, &registers)
+            .doing("looking at where a thread is")?;
+        let process = self.processes.get(&thread.process);
+        Ok(Some(Sight {
+            thread: id,
+            process: process.map_or(id, |process| process.first),
+            ran: thread.ran,
+            stance,
+            place,
+        }))
+    }
+
+    fn look_at_everyone(&mut self) -> Result<Vec<Sight>> {
+        let ids: Vec<_> = self.threads.keys().copied().collect();
+        let sights = ids
+            .into_iter()
+            .filter_map(|id| self.look_at(id).transpose());
+        sights.collect()
+    }
+
+    fn watch_the_turn(&mut self, id: ThreadId) -> Result<()> {
+        if self.watch.as_mut().and_then(Watch::turn).is_none() {
+            return Ok(());
+        }
+        let after = self.look_at(id)?;
+        if let Some(turn) = self.watch.as_mut().and_then(Watch::turn) {
+            turn.after = after;
+        }
+        Ok(())
+    }
+
+    /// Quien acaba por su cuenta ya no está para mirarlo, y lo que explica su final es lo de antes.
+    fn watch_the_end(&mut self, outcome: Outcome) -> Result<()> {
+        if self.watch.is_none() {
+            return Ok(());
+        }
+        let ending = match outcome {
+            Outcome::Deadlock | Outcome::TooLong => self.look_at_everyone()?,
+            Outcome::Killed(signal) => {
+                let struck = self.struck.take();
+                struck
+                    .filter(|(last, _)| *last == signal)
+                    .map(|(_, sight)| sight)
+                    .into_iter()
+                    .collect()
+            }
+            Outcome::Exited(_) | Outcome::Paused => Vec::new(),
+        };
+        if let Some(watch) = &mut self.watch {
+            watch.trace.ending = ending;
+        }
+        Ok(())
     }
 
     pub fn report(&self, outcome: Outcome, output: &[u8]) -> Report {
@@ -272,6 +387,7 @@ impl<'a> Tracer<'a> {
             refused: self.refused.iter().cloned().collect(),
             absent: self.absent.difference(&self.present).cloned().collect(),
             log: self.log.clone(),
+            trace: self.watch.as_ref().map(|watch| watch.trace.clone()),
         }
     }
 
@@ -286,11 +402,19 @@ impl<'a> Tracer<'a> {
     }
 
     /// Todo lo que pasa entra en la huella; en el registro, solo si se pidió.
-    fn note(&mut self, id: ThreadId, values: &[u64], text: impl FnOnce() -> String) {
+    fn note(&mut self, id: ThreadId, values: &[u64], act: impl FnOnce() -> Act) {
         self.fingerprint.add(&[id.into()]);
         self.fingerprint.add(values);
-        if self.settings.log && self.log.len() < MAX_LOG {
-            self.log.push(format!("{id}: {}", text()));
+        let logs = self.settings.log && self.log.len() < MAX_LOG;
+        if !logs && self.watch.is_none() {
+            return;
+        }
+        let act = act();
+        if logs {
+            self.log.push(format!("{id}: {act}"));
+        }
+        if let Some(watch) = &mut self.watch {
+            watch.act(act);
         }
     }
 
@@ -302,12 +426,15 @@ impl<'a> Tracer<'a> {
             position: Position::Program { signal: 0 },
             counter: None,
             clear_on_exit: 0,
+            newborn: true,
+            ran: 0,
         };
         self.threads.insert(id, thread);
         let born = self.world.clock().elapsed();
         let process = self.processes.entry(process).or_insert_with(|| Process {
             born,
             memory: 0,
+            first: id,
             threads: BTreeSet::new(),
             lender: None,
             headless: false,
@@ -354,8 +481,32 @@ impl<'a> Tracer<'a> {
         let slice = self.world.slice();
         let thread = self.threads.get_mut(&id).ok_or(Error::Unknown(id))?;
         let tid = thread.tid;
-        let event = self.runner.run(tid, &mut thread.counter, slice, signal);
-        let position = match event.doing("running the program")? {
+        if std::mem::take(&mut thread.newborn) {
+            // Es un turno entero, sin contar nada: yendo instrucción a instrucción esa salida no se ve, y según lo que
+            // se retrasara el contador habría un turno más o uno menos.
+            let event = self.runner.go_awake(tid, Resume::ToSyscall, signal);
+            return self.after_running(id, slice, event.doing("starting a thread")?);
+        }
+        let mut walk = None;
+        if let Some(watch) = &mut self.watch
+            && let Some(steps) = watch.walk()
+        {
+            let modules = watch.modules(tid, &self.settings.root);
+            walk = Some((steps, modules.doing("looking at where a thread is")?));
+        }
+        let steps = walk.as_mut().map(|(walk, _)| walk);
+        let event = self
+            .runner
+            .run(tid, &mut thread.counter, slice, signal, steps);
+        if let (Some(watch), Some((walk, modules))) = (&mut self.watch, walk) {
+            watch.walked(walk, modules);
+        }
+        self.after_running(id, slice, event.doing("running the program")?)
+    }
+
+    fn after_running(&mut self, id: ThreadId, slice: Option<Slice>, event: Event) -> Result<Turn> {
+        let tid = self.thread(id)?.tid;
+        let position = match event {
             Event::Cut(reason) => {
                 if let Some(slice) = slice {
                     self.world.cut(slice, reason);
@@ -363,11 +514,11 @@ impl<'a> Tracer<'a> {
                 self.cuts += 1;
                 let registers = dj_sys::registers(tid).doing("reading registers")?;
                 let place = [registers.rip, registers.rsp, registers.rax];
-                self.note(id, &place, || {
-                    format!(
-                        "cut at {:#x}, {reason:?} after {slice:?}, rax = {:#x}",
-                        registers.rip, registers.rax
-                    )
+                self.note(id, &place, || Act::Cut {
+                    address: registers.rip,
+                    rax: registers.rax,
+                    slice,
+                    reason,
                 });
                 self.put(id, Position::Program { signal: 0 })?;
                 // Cortarlo para devolverle la CPU no serviría de nada.
@@ -387,9 +538,11 @@ impl<'a> Tracer<'a> {
                 let cycles = signal == libc::SIGSEGV && self.read_cycles(id, tid)?;
                 if !cycles {
                     let registers = dj_sys::registers(tid).doing("reading registers")?;
-                    self.note(id, &[signal as u64, registers.rip], || {
-                        format!("signal {signal} at {:#x}", registers.rip)
+                    self.note(id, &[signal as u64, registers.rip], || Act::Signal {
+                        number: signal,
+                        address: registers.rip,
                     });
+                    self.struck = self.look_at(id)?.map(|sight| (signal, sight));
                 }
                 Position::Program {
                     signal: if cycles { 0 } else { signal },
@@ -418,7 +571,7 @@ impl<'a> Tracer<'a> {
             registers.rip += 1;
         }
         dj_sys::set_registers(tid, &registers).doing("answering a clock")?;
-        self.note(id, &[now], || format!("rdtsc = {now}"));
+        self.note(id, &[now], || Act::Cycles(now));
         Ok(true)
     }
 
@@ -452,12 +605,10 @@ impl<'a> Tracer<'a> {
 
     fn note_result(&mut self, id: ThreadId, call: &Call, result: i64) {
         let number = call.number();
-        self.note(id, &[number as u64, result as u64], || {
-            let arguments: Vec<_> = (0..4)
-                .map(|index| format!("{:#x}", call.argument(index)))
-                .collect();
-            let name = calls::name(number);
-            format!("{name}({}) = {result}", arguments.join(", "))
+        self.note(id, &[number as u64, result as u64], || Act::Call {
+            name: calls::name(number),
+            arguments: [0, 1, 2, 3].map(|index| call.argument(index)),
+            result,
         });
     }
 
@@ -519,7 +670,10 @@ impl<'a> Tracer<'a> {
             Plan::Exit => {
                 let tid = self.thread(id)?.tid;
                 self.note(id, &[call.number() as u64, call.argument(0)], || {
-                    format!("{}({})", calls::name(call.number()), call.argument(0))
+                    Act::Exit {
+                        name: calls::name(call.number()),
+                        code: call.argument(0),
+                    }
                 });
                 match self.runner.go(tid, Resume::ToSyscall, 0) {
                     Ok(Event::Stopped(Stop::Exit)) => self.end(id),
@@ -1170,7 +1324,7 @@ impl<'a> Tracer<'a> {
         {
             thread.clear_on_exit = clear;
         }
-        self.note(parent, &[id.into()], || format!("creates thread {id}"));
+        self.note(parent, &[id.into()], || Act::Create(id));
         Ok(())
     }
 

@@ -283,7 +283,11 @@ impl Lab {
                 (&self.template, Request::Run(settings))
             }
             Origin::Moment { moment, future } => {
-                let order = Order { margin, future };
+                let order = Order {
+                    margin,
+                    future,
+                    watch: None,
+                };
                 (&moment.template, Request::GoOn(order))
             }
         };

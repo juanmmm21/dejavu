@@ -1,4 +1,5 @@
 use crate::Rng;
+use serde::{Deserialize, Serialize};
 
 /// El carácter de una semilla. Unos fallos piden cambiar de hilo a cada paso y otros dejar que uno corra mucho
 /// rato: en vez de un término medio, cada semilla va a un extremo distinto.
@@ -18,7 +19,7 @@ pub struct Profile {
 }
 
 /// Cuánto corre un hilo antes de quitarle la CPU.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Slice {
     /// Saltos condicionales, que es lo único que la CPU cuenta sin equivocarse.
     pub branches: u64,
@@ -30,7 +31,8 @@ pub struct Slice {
 }
 
 /// Por qué se le ha quitado la CPU.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Reason {
     Spent,
     Spinning,

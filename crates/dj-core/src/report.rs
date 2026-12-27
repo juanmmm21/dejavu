@@ -1,3 +1,4 @@
+use crate::Trace;
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display, Formatter};
 
@@ -56,6 +57,8 @@ pub struct Report {
     pub absent: Vec<String>,
     /// Qué hizo cada hilo, si se pidió.
     pub log: Vec<String>,
+    /// Por dónde iba cada hilo, si se pidió.
+    pub trace: Option<Trace>,
 }
 
 /// Lo que se le pide al trazador, en su primer argumento y en JSON.
@@ -80,6 +83,9 @@ pub struct Order {
     pub margin: u64,
     /// La semilla que decide desde aquí. Sin ella sigue la de siempre, como si no se hubiera parado.
     pub future: Option<u64>,
+    /// Apuntar dónde está cada hilo ahora, durante estos turnos y, si no acaba bien, al final. No cambia nada de lo que
+    /// pasa.
+    pub watch: Option<u64>,
 }
 
 /// Una ejecución: qué programa y con qué semilla.
@@ -110,6 +116,7 @@ impl Settings {
         Order {
             margin: self.margin,
             future: None,
+            watch: None,
         }
     }
 }
