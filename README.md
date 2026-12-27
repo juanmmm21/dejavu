@@ -4,17 +4,7 @@
 
 Some bugs show up once in a thousand runs and vanish when you look for them. dejavu does not need the program to be changed or recompiled.
 
-```console
-$ dejavu hunt --seeds 5000 -- ./bank
-dejavu: 38 seeds in 0.2 s (158 per second)
-balance: 20, expected 40
-seed 6 makes it fail: exited with code 1
-replayed, and it failed again step by step
-
-$ dejavu run --seed 6 -- ./bank
-balance: 20, expected 40
-dejavu: seed 6: exited with code 1 (262 steps, 3 threads, fingerprint 2f9b0cb043473575)
-```
+![dejavu tries 39 seeds in 0.2 seconds, finds that seed 6 loses half of the money, and repeats that run](docs/screenshots/hunt.png)
 
 `bank` is one of the samples in this repository: two threads deposit money without a lock. Run normally on the same computer, it failed 3 times in 5,000, and never when asked to. With seed 6 it always does.
 
@@ -59,24 +49,7 @@ It searches by halves, so long runs need few steps, and then looks further ahead
 
 `dejavu explain` does the same search, or takes its result, and shows how the threads crossed:
 
-```console
-$ dejavu explain --seed 6 --at 242 --future 1 -- ./bank
-seed 6 makes it fail: exited with code 1 (262 steps)
-
-after step 242:
-  ...
-  thread 1: stopped since step 242
-      at src/main.rs:44  `balance.store(before + 1, Ordering::SeqCst);`
-  ...
-
-then seed 6 does this, and its first step is the one that dooms it:
-  step 243: thread 2 runs
-      src/main.rs:41  `scope.spawn(|| {`
-      src/main.rs:42  `for _ in 0..DEPOSITS {`, 21 times
-      src/main.rs:43  `let before = balance.load(Ordering::SeqCst);`, 20 times
-      src/main.rs:44  `balance.store(before + 1, Ordering::SeqCst);`, 20 times
-  ...
-```
+![dejavu explain: thread 1 is stopped right before writing the balance, and in the next step thread 2 makes its 20 deposits](docs/screenshots/explain.png)
 
 Thread 1 had read the balance and was about to write it. Thread 2 made its 20 deposits in between, and then thread 1 wrote over them. The full output goes on with the next steps and with the future that ends well. If the run ends in a deadlock, it also says where each thread waits.
 
@@ -105,7 +78,7 @@ On a Ryzen 7 7700X with Linux 7.0 and 16 machines at a time, December 2026:
 
 These small programs run at 250 to 290 seeds per second, and futures from a frozen step at a similar rate. Larger ones are slower than outside: around 20 to 30 times in most of the test suites measured, and up to 180 in the worst.
 
-In the tests of two real projects it has found four bugs so far: a file lock that stayed held because a process being launched at that moment inherited it, a command that removes every lock and missed one that was being renewed, a change that did not always reach the other side of a synchronization, and a test that depended on the date of `/tmp`. Knowing where to look, three of them were then seen without dejavu too. The log of the failing run shows each one step by step.
+In the tests of two real projects it has found five bugs so far: a file lock that stayed held because a process being launched at that moment inherited it, a command that removes every lock and missed one that was being renewed, a change that did not always reach the other side of a synchronization, a note that was missed if it was saved in a folder created a moment before, and a test that depended on the date of `/tmp`. Knowing where to look, three of them were then seen without dejavu too. The log of the failing run shows each one step by step.
 
 `explain` was tried on the first of them, a run of 6,172 steps. In 142 seconds, with 60 futures per step, it showed the thread that asks for the lock and is refused, and the line of another file where a process was being launched at that moment. In the future that ends well, that process gets to its `execve` first and the lock is free.
 
