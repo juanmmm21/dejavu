@@ -224,6 +224,51 @@ fn a_bug_can_be_avoided_until_it_cannot() {
     assert_eq!(failing_futures("philosophers", &seed, steps - 1), 40);
 }
 
+/// El número que va detrás de `before`.
+fn number_after(said: &str, before: &str) -> u32 {
+    let (_, rest) = said.split_once(before).unwrap();
+    let digits = rest.split(|letter: char| !letter.is_ascii_digit()).next();
+    digits.unwrap().parse().unwrap()
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn the_last_chance_is_followed_by_steps_without_one() {
+    let seed = hunt("philosophers", "5000", "deadlock");
+    let options = ["--seed", &seed, "--futures", "40"];
+    let output = dejavu("last-chance", &options, "philosophers");
+    let said = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{said}");
+    assert!(said.contains("it ended well again step by step"), "{said}");
+    let step = number_after(&said, "the last chance is step ");
+    assert!(failing_futures("philosophers", &seed, step) < 40);
+    assert_eq!(failing_futures("philosophers", &seed, step + 1), 40);
+
+    let future = number_after(&said, "future ").to_string();
+    let step = step.to_string();
+    let options = ["--seed", &seed, "--at", &step, "--future", &future];
+    let rescued = dejavu("run", &options, "philosophers");
+    assert!(rescued.status.success(), "{}", text(&rescued));
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_seed_that_ends_well_needs_no_last_chance() {
+    let output = dejavu("last-chance", &["--seed", "3"], "everything");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(text(&output).contains("seed 3 does not make it fail"));
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_program_that_always_fails_never_had_a_chance() {
+    let options = ["--seed", "0", "--futures", "20"];
+    let output = dejavu("last-chance", &options, "no-such-sample");
+    let said = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{said}");
+    assert!(said.contains("not even from the start"), "{said}");
+}
+
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn a_future_repeats_and_another_is_different() {
