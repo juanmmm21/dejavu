@@ -150,6 +150,22 @@ Useful options: `--with PATH` copies a file or directory, `-e NAME=value` sets a
 
 The clock starts on 1 January 2026 unless `--date` says otherwise. Give it a later day if the program takes for granted that some date has already passed: a test with data from last month fails with every seed if its clock is behind. The day does not change what a seed decides.
 
+### Programs in Python
+
+The interpreter is one more program: give dejavu its library and your code with `--with`. The global interpreter lock does not save a program like this one, where two threads add 20 each to the same total, reading it and writing it back:
+
+```console
+$ dejavu hunt --with /usr/lib/python3.14 --with race.py -- /usr/bin/python3 race.py
+...
+AssertionError: 20
+seed 661 makes it fail: exited with code 1
+replayed, and it failed again step by step
+```
+
+It was the only one of 676 seeds that failed, and 5,000 normal runs did not fail once. To hunt in a test suite, run `python3 -m pytest` the same way. Starting the interpreter takes thousands of steps that are always alike, so with short tests it pays to freeze the machine after them and try futures instead of seeds: `dejavu futures --seed 0 --at 7000`.
+
+### Long hunts
+
 To go on hunting for a while, `--limit SECONDS` tries as many seeds as fit in that time and skips the ones that are too slow.
 
 `hunt`, `futures`, `last-chance` and `explain` exit with 0 if nothing failed, 1 if something did and 125 if dejavu itself could not do its work.
