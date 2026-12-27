@@ -1,5 +1,7 @@
 //! El bucle: a quién le toca, qué pide y qué se le contesta.
 
+mod timers;
+
 use crate::calls::{self, Call, Limit, Plan};
 use crate::instruction::Kind;
 use crate::memory_map::shared_key;
@@ -10,13 +12,14 @@ use crate::stage::Gate;
 use crate::status::{self, Signals};
 use crate::watch::Watch;
 use dj_core::{
-    Act, FileTimes, Fingerprint, FutexKey, Next, Order, Outcome, Report, Settings, Sight, Slice,
-    Stance, ThreadId, Wait, Wake, World,
+    Act, AlarmId, FileTimes, Fingerprint, FutexKey, Next, Order, Outcome, Report, Settings, Sight,
+    Slice, Stance, ThreadId, Wait, Wake, World,
 };
 use dj_sys::{Counter, Doorbell, Resume, Status, Stop, SyscallStop};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::time::Duration;
+use timers::Timers;
 
 const CLONE_VM: u64 = 0x100;
 const CLONE_THREAD: u64 = 0x1_0000;
@@ -33,6 +36,8 @@ const GRACE: Duration = Duration::from_millis(50);
 const STAT_COPY: &str = "/dev/.dejavu-stat";
 const LONGEST_PATH: usize = 128;
 const PAGE: u64 = 4096;
+/// Con lo que el kernel dice que una llamada se repite si el manejador de la señal lo pidió.
+const RESTART: i64 = -512;
 const MAX_LOG: usize = 200_000;
 
 #[derive(Debug, thiserror::Error)]
@@ -70,26 +75,23 @@ enum Position {
     /// Ha pedido algo al sistema y aún no se ha atendido.
     Asking(Call),
     /// Espera a que se le conteste desde aquí.
-    Waiting { call: Call, kind: Pause },
+    Waiting {
+        call: Call,
+        wait: Wait,
+        /// Dónde dejar lo que faltaba si lo despiertan antes. Cero, en ningún sitio.
+        rest: u64,
+    },
     /// Su llamada no pudo seguir y se volverá a hacer.
     Again {
         call: Call,
         until: Option<Duration>,
         /// Lo que contesta la llamada si se acaba el tiempo.
         expired: i64,
+        /// Lo que contesta si la corta una señal.
+        cut: i64,
     },
     /// Ha prestado su memoria a un hijo.
     Lending(Call),
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Pause {
-    Futex,
-    /// Con dónde dejar lo que faltaba si lo despiertan antes.
-    Sleep {
-        until: Duration,
-        rest: u64,
-    },
 }
 
 #[derive(Debug)]
@@ -139,6 +141,9 @@ pub struct Tracer<'a> {
     fingerprint: Fingerprint,
     file_times: FileTimes,
     ports: Ports,
+    timers: Timers,
+    /// Alguna vez se ha mandado una señal.
+    signaled: bool,
     steps: u64,
     cuts: u64,
     refused: BTreeSet<String>,
@@ -183,6 +188,8 @@ impl<'a> Tracer<'a> {
             fingerprint: Fingerprint::default(),
             file_times: FileTimes::new(Duration::from_secs(settings.date)),
             ports: Ports::new(),
+            timers: Timers::default(),
+            signaled: false,
             steps: 0,
             cuts: 0,
             refused: BTreeSet::new(),
@@ -245,15 +252,22 @@ impl<'a> Tracer<'a> {
             if self.steps > self.settings.max_steps {
                 return Ok(Outcome::TooLong);
             }
-            let Next::Run(id, wake) = self.world.next(self.yielding) else {
-                if self.last_chance {
-                    return Ok(Outcome::Deadlock);
+            self.deliver_timers()?;
+            let (id, wake) = match self.world.next(self.yielding) {
+                Next::Run(id, wake) => (id, wake),
+                Next::Ring(alarm) => {
+                    self.ring(alarm)?;
+                    self.last_chance = false;
+                    continue;
                 }
-                // El kernel también hace cosas solo, como reintentar un envío.
-                self.last_chance = true;
-                std::thread::sleep(GRACE);
-                self.world.changed();
-                continue;
+                Next::Deadlock if self.last_chance => return Ok(Outcome::Deadlock),
+                Next::Deadlock => {
+                    // El kernel también hace cosas solo, como reintentar un envío.
+                    self.last_chance = true;
+                    std::thread::sleep(GRACE);
+                    self.world.changed();
+                    continue;
+                }
             };
             if let Some(thread) = self.threads.get_mut(&id) {
                 thread.ran = self.steps;
@@ -262,6 +276,10 @@ impl<'a> Tracer<'a> {
                 watch.begin(self.steps, id);
             }
             let turn = self.turn(id, wake)?;
+            // La señal pudo llegar cuando iba a hacer la llamada en la que ahora espera.
+            if self.world.is_waiting(id) && self.is_due(id)? {
+                self.world.interrupt(id);
+            }
             self.watch_the_turn(id)?;
             match turn {
                 Turn::Continue => self.yielding = false,
@@ -419,6 +437,14 @@ impl<'a> Tracer<'a> {
         }
     }
 
+    /// Un temporizador no es de ningún hilo.
+    fn note_ring(&mut self, alarm: AlarmId) {
+        self.fingerprint.add(&[alarm.into()]);
+        if self.settings.log && self.log.len() < MAX_LOG {
+            self.log.push(format!("timer {alarm} expires"));
+        }
+    }
+
     fn add_thread(&mut self, tid: i32, process: i32) -> Result<ThreadId> {
         let id = self.world.spawn();
         let thread = Thread {
@@ -447,10 +473,18 @@ impl<'a> Tracer<'a> {
         match self.thread(id)?.position {
             Position::Program { signal } => self.run_program(id, signal),
             Position::Asking(call) => self.attend(id, call),
-            Position::Waiting { call, kind } => {
-                let result = match (kind, wake) {
+            Position::Waiting { call, wait, rest } => {
+                let result = match (wait, wake) {
+                    // Era para todo el proceso, y otro hilo se ha adelantado.
+                    (_, Wake::Interrupted) if !self.is_due(id)? => {
+                        self.world.wait(id, wait);
+                        return Ok(Turn::Continue);
+                    }
+                    (Wait::Futex { until: None, .. }, Wake::Interrupted) => {
+                        return self.take_back_futex(id, &call);
+                    }
                     (_, Wake::Interrupted) => {
-                        if let Pause::Sleep { until, rest } = kind
+                        if let Wait::Sleep { until } = wait
                             && rest != 0
                         {
                             let left = until.saturating_sub(self.world.clock().elapsed());
@@ -459,7 +493,7 @@ impl<'a> Tracer<'a> {
                         }
                         -i64::from(libc::EINTR)
                     }
-                    (Pause::Futex, Wake::TimedOut) => -i64::from(libc::ETIMEDOUT),
+                    (Wait::Futex { .. }, Wake::TimedOut) => -i64::from(libc::ETIMEDOUT),
                     _ => 0,
                 };
                 self.answer(id, &call, result)
@@ -468,7 +502,11 @@ impl<'a> Tracer<'a> {
                 call,
                 until,
                 expired,
-            } => self.repeat(id, &call, until, expired, wake == Wake::TimedOut),
+                cut,
+            } => {
+                let last = wake == Wake::TimedOut;
+                self.repeat(id, &call, until, expired, cut, last)
+            }
             Position::Lending(call) => {
                 let tid = self.thread(id)?.tid;
                 let event = self.runner.go(tid, Resume::ToSyscall, 0);
@@ -637,7 +675,11 @@ impl<'a> Tracer<'a> {
                     let tid = self.thread(id)?.tid;
                     self.launching = self.program_name(tid, call.argument(0));
                 }
+                let closes = self.closes_a_timer(self.thread(id)?.tid, &call);
                 let turn = self.pass(id, &call, None)?;
+                if closes {
+                    self.drop_closed_timers().doing("closing a timer")?;
+                }
                 self.world.changed();
                 Ok(turn)
             }
@@ -652,6 +694,8 @@ impl<'a> Tracer<'a> {
                 if turn != Turn::Continue {
                     return Ok(turn);
                 }
+                // Hay quien espera señales sin que lo corten, como `sigwait`.
+                self.world.changed();
                 self.announce_signals()?;
                 self.collect_killed(id)
             }
@@ -686,6 +730,7 @@ impl<'a> Tracer<'a> {
                 }
             }
             Plan::Futex => self.futex(id, &call),
+            Plan::Timer => self.attend_timer(id, &call),
             Plan::ClockGettime => self.answer_with(id, &call, |this| {
                 let clock = this.world.read_clock();
                 let time = match call.argument(0) as i32 {
@@ -799,9 +844,9 @@ impl<'a> Tracer<'a> {
         } else {
             call.argument(request + 1)
         };
-        let kind = Pause::Sleep { until, rest };
-        self.world.wait(id, Wait::Sleep { until });
-        self.put(id, Position::Waiting { call, kind })?;
+        let wait = Wait::Sleep { until };
+        self.world.wait(id, wait);
+        self.put(id, Position::Waiting { call, wait, rest })?;
         Ok(Turn::Continue)
     }
 
@@ -833,9 +878,10 @@ impl<'a> Tracer<'a> {
                 };
                 match self.prepare_wait(id, call, private, with_mask, realtime) {
                     Ok(Some((key, until))) => {
-                        self.world.wait(id, Wait::Futex { key, mask, until });
-                        let (call, kind) = (*call, Pause::Futex);
-                        self.put(id, Position::Waiting { call, kind })?;
+                        let wait = Wait::Futex { key, mask, until };
+                        self.world.wait(id, wait);
+                        let (call, rest) = (*call, 0);
+                        self.put(id, Position::Waiting { call, wait, rest })?;
                         Ok(Turn::Continue)
                     }
                     Ok(None) => self.answer(id, call, -i64::from(libc::EAGAIN)),
@@ -932,6 +978,7 @@ impl<'a> Tracer<'a> {
         if calls::may_take_a_port(call) {
             self.ports.offer().doing("choosing a port")?;
         }
+        self.count_laps(tid, call).doing("reading a timer")?;
         let mut event = self
             .runner
             .go(tid, Resume::ToSyscall, 0)
@@ -966,16 +1013,17 @@ impl<'a> Tracer<'a> {
                 limit.flatten().map(|limit| now.saturating_add(limit))
             }
         };
-        self.park(id, call, until, expired)
+        self.park(id, call, until, expired, result)
     }
 
-    /// Deja al hilo a punto de repetir la llamada.
+    /// Deja al hilo a punto de repetir la llamada. `cut` es lo que dijo el kernel al cortarla.
     fn rewind(
         &mut self,
         id: ThreadId,
         call: &Call,
         until: Option<Duration>,
         expired: i64,
+        cut: i64,
     ) -> Result<Turn> {
         let tid = self.thread(id)?.tid;
         let mut registers = call.registers;
@@ -986,6 +1034,11 @@ impl<'a> Tracer<'a> {
             call: *call,
             until,
             expired,
+            cut: if is_repeatable(cut) {
+                cut
+            } else {
+                -i64::from(libc::EINTR)
+            },
         };
         self.put(id, position)?;
         Ok(Turn::Continue)
@@ -998,9 +1051,26 @@ impl<'a> Tracer<'a> {
         call: &Call,
         until: Option<Duration>,
         expired: i64,
+        cut: i64,
     ) -> Result<Turn> {
         self.world.wait(id, Wait::Retry { until });
-        self.rewind(id, call, until, expired)
+        self.rewind(id, call, until, expired, cut)
+    }
+
+    /// Una señal corta un `futex` sin límite. Si su manejador lo pidió, el kernel lo repetirá después.
+    fn take_back_futex(&mut self, id: ThreadId, call: &Call) -> Result<Turn> {
+        let tid = self.thread(id)?.tid;
+        let mut registers = call.registers;
+        registers.orig_rax = u64::MAX;
+        dj_sys::set_registers(tid, &registers).doing("taking back a call")?;
+        let event = self.runner.go_awake(tid, Resume::ToSyscall, 0);
+        match event.doing("taking back a call")? {
+            Event::Stopped(Stop::Syscall) => {}
+            Event::Stopped(Stop::Exit) => return self.end(id),
+            event => return Err(Error::Unexpected(id, event)),
+        }
+        self.rewind(id, call, None, 0, RESTART)?;
+        self.repeat(id, call, None, 0, RESTART, false)
     }
 
     /// Vuelve a hacer una llamada que se quedó a medias.
@@ -1010,6 +1080,7 @@ impl<'a> Tracer<'a> {
         call: &Call,
         until: Option<Duration>,
         expired: i64,
+        cut: i64,
         last: bool,
     ) -> Result<Turn> {
         let tid = self.thread(id)?.tid;
@@ -1032,11 +1103,12 @@ impl<'a> Tracer<'a> {
                         return Ok(Turn::Continue);
                     }
                     if signals.catches(arrived) {
-                        // La llamada acaba aquí: el programa verá que la cortó una señal.
+                        // La llamada acaba aquí. Si `cut` es de las que se repiten, el kernel mira si el manejador
+                        // lo pidió, y si no le dice al programa que la cortó una señal.
                         let mut registers = call.registers;
-                        registers.rax = -i64::from(libc::EINTR) as u64;
+                        registers.rax = cut as u64;
                         dj_sys::set_registers(tid, &registers).doing("ending a call")?;
-                        self.note_result(id, call, -i64::from(libc::EINTR));
+                        self.note_result(id, call, cut);
                         self.put(id, Position::Program { signal: arrived })?;
                         return Ok(Turn::Continue);
                     }
@@ -1046,8 +1118,10 @@ impl<'a> Tracer<'a> {
                 event => return Err(Error::Unexpected(id, event)),
             }
         }
-        if let Plan::Poll(limit) = calls::plan(call) {
-            return self.poll(id, call, limit, until, last);
+        match calls::plan(call) {
+            Plan::Poll(limit) => return self.poll(id, call, limit, until, last),
+            Plan::Futex => return self.futex(id, call),
+            _ => {}
         }
         debug_assert!(expired != 0);
         let turn = self.pass(id, call, until.map(|until| (until, last)))?;
@@ -1067,6 +1141,10 @@ impl<'a> Tracer<'a> {
         last: bool,
     ) -> Result<Turn> {
         let tid = self.thread(id)?.tid;
+        if self.signaled && self.is_due_in(tid, call).doing("looking at signals")? {
+            // Se corta en el acto, así que puede ir como la pidió el programa.
+            return self.pass(id, call, None);
+        }
         let scratch = call.registers.rsp.wrapping_sub(SCRATCH);
         self.write(id, scratch, &[0; 16])
             .doing("borrowing some of the stack")?;
@@ -1082,16 +1160,17 @@ impl<'a> Tracer<'a> {
         }
         let result = dj_sys::registers(tid).doing("reading registers")?.rax as i64;
         if is_restart(result) {
-            return self.rewind(id, call, until, 0);
+            return self.rewind(id, call, until, 0, result);
         }
-        if result != 0 || last {
+        let nothing = calls::nothing(call);
+        if result != nothing || last {
             return self.settle(id, call, result);
         }
         for (address, bytes) in sets {
             self.write(id, address, &bytes)
                 .doing("restoring what a wait asked for")?;
         }
-        self.park(id, call, until, 0)
+        self.park(id, call, until, nothing, -i64::from(libc::EINTR))
     }
 
     /// `select` borra lo que le preguntan al contestar que no hay nada.
@@ -1132,7 +1211,7 @@ impl<'a> Tracer<'a> {
                     let result = dj_sys::registers(tid).doing("reading registers")?.rax as i64;
                     if is_restart(result) {
                         // Ha llegado una señal: el kernel iba a repetirla él, pero así se ve venir.
-                        return self.rewind(id, call, None, -i64::from(libc::EAGAIN));
+                        return self.rewind(id, call, None, -i64::from(libc::EAGAIN), result);
                     }
                     if result == 0 {
                         self.replace_dates(tid, call)
@@ -1351,6 +1430,9 @@ impl<'a> Tracer<'a> {
         if let Some(lender) = process.lender.take() {
             self.world.repay(lender);
         }
+        let process = self.thread(id)?.process;
+        self.drop_timers_of(process, true);
+        self.drop_closed_timers().doing("closing a timer")?;
         self.replace_random(tid)
             .doing("replacing the random bytes of a new program")
     }
@@ -1474,6 +1556,8 @@ impl<'a> Tracer<'a> {
             self.forget(id);
         }
         self.processes.remove(&pid);
+        self.drop_timers_of(pid, false);
+        self.drop_closed_timers().doing("closing a timer")?;
         if let Some(lender) = lender {
             self.world.repay(lender);
         }
@@ -1533,6 +1617,7 @@ impl<'a> Tracer<'a> {
 
     /// Saca de su espera a quien le haya llegado una señal que le importe.
     fn announce_signals(&mut self) -> Result<()> {
+        self.signaled = true;
         let mut served = BTreeSet::new();
         let waiting: Vec<_> = self
             .threads
@@ -1549,6 +1634,31 @@ impl<'a> Tracer<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Si a un hilo le espera una señal que lo sacaría de una llamada.
+    fn is_due(&self, id: ThreadId) -> Result<bool> {
+        if !self.signaled {
+            return Ok(false);
+        }
+        let tid = self.thread(id)?.tid;
+        // Casi nunca hay ninguna, y saberlo así cuesta mucho menos que leer `/proc`.
+        let some = |shared| dj_sys::pending_signals(tid, shared).map(|found| !found.is_empty());
+        if !some(false).doing("looking at signals")? && !some(true).doing("looking at signals")? {
+            return Ok(false);
+        }
+        let (own, shared) = Signals::of(tid).doing("looking at signals")?.is_due();
+        Ok(own || shared)
+    }
+
+    /// Lo mismo, con las señales que destapa la llamada mientras espera.
+    fn is_due_in(&self, tid: i32, call: &Call) -> io::Result<bool> {
+        let Some(address) = calls::mask(call) else {
+            return Ok(false);
+        };
+        let mask = dj_sys::read_u64(tid, address)?;
+        let (own, shared) = Signals::of(tid)?.under(mask).is_due();
+        Ok(own || shared)
     }
 }
 
@@ -1569,6 +1679,11 @@ fn read_path(tid: i32, address: u64) -> Option<String> {
 /// Lo que devuelve el kernel por dentro para que una llamada se repita. El programa nunca lo ve.
 fn is_restart(result: i64) -> bool {
     matches!(-result, 512..=514 | 516)
+}
+
+/// Si la llamada se puede repetir después de atender la señal que la cortó. Las otras acaban con `EINTR`.
+fn is_repeatable(result: i64) -> bool {
+    matches!(-result, 512 | 513)
 }
 
 fn is_interruption(result: i64) -> bool {

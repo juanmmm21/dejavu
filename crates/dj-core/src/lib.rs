@@ -7,6 +7,7 @@ mod fingerprint;
 mod profile;
 mod report;
 mod rng;
+mod timer;
 mod trace;
 mod world;
 
@@ -16,5 +17,6 @@ pub use fingerprint::Fingerprint;
 pub use profile::{GLANCE, Reason, Slice};
 pub use report::{Order, Outcome, Report, Request, Settings};
 pub use rng::Rng;
+pub use timer::Timer;
 pub use trace::{Act, Module, Path, Place, Sight, Stance, Trace, Turn, Visit};
-pub use world::{FutexKey, Next, ThreadId, Wait, Wake, World};
+pub use world::{AlarmId, FutexKey, Next, ThreadId, Wait, Wake, World};

@@ -5,6 +5,8 @@ use std::time::Duration;
 
 /// Número de un hilo por orden de nacimiento. El del sistema no vale: no es cosa de la semilla.
 pub type ThreadId = u32;
+/// Número de un temporizador, por orden de estreno.
+pub type AlarmId = u32;
 
 const SCHEDULE: u64 = 1;
 const TIME: u64 = 2;
@@ -86,14 +88,24 @@ enum State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
     Run(ThreadId, Wake),
+    /// Ha vencido este temporizador. Hay que decírselo al programa y volver a preguntar.
+    Ring(AlarmId),
     /// Nadie puede seguir y ningún reloj lo va a arreglar.
     Deadlock,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Alarm {
+    at: Duration,
+    /// Avisa con una señal, así que llega aunque nadie la espere.
+    breaks_in: bool,
 }
 
 /// Quién puede correr, quién espera a qué y qué hora es.
 #[derive(Debug)]
 pub struct World {
     threads: BTreeMap<ThreadId, State>,
+    alarms: BTreeMap<AlarmId, Alarm>,
     current: Option<ThreadId>,
     born: ThreadId,
     clock: Clock,
@@ -103,6 +115,8 @@ pub struct World {
     entropy: Rng,
     tickets: u64,
     changes: u64,
+    /// El último en correr perdió la CPU por estar esperando sin soltarla.
+    spinning: bool,
     spent: Spent,
     /// Prioridad de cada hilo, si esta semilla las usa. Gana la más alta.
     ranks: BTreeMap<ThreadId, u64>,
@@ -116,6 +130,7 @@ impl World {
         let mut schedule = Rng::new(seed, SCHEDULE);
         Self {
             threads: BTreeMap::new(),
+            alarms: BTreeMap::new(),
             current: None,
             born: 0,
             clock: Clock::default(),
@@ -125,6 +140,7 @@ impl World {
             entropy: Rng::new(seed, ENTROPY),
             tickets: 0,
             changes: 0,
+            spinning: false,
             spent: Spent::default(),
             ranks: BTreeMap::new(),
             lowest: FIRST_RANK,
@@ -212,12 +228,42 @@ impl World {
     /// Le han quitado la CPU a un hilo tras `slice`.
     pub fn cut(&mut self, slice: Slice, reason: Reason) {
         self.spent.cut(slice, reason);
+        self.spinning = reason == Reason::Spinning;
         let branches = match reason {
             Reason::Spinning => GLANCE,
             Reason::Spent => slice.branches,
         };
         self.clock
             .advance(Duration::from_nanos(branches + slice.steps));
+    }
+
+    /// Pone en hora un temporizador, o lo quita si no hay `at`. `breaks_in`: avisa con una señal.
+    pub fn set_alarm(&mut self, id: AlarmId, at: Option<Duration>, breaks_in: bool) {
+        match at {
+            Some(at) => drop(self.alarms.insert(id, Alarm { at, breaks_in })),
+            None => drop(self.alarms.remove(&id)),
+        }
+    }
+
+    /// El primero que ya haya vencido. Solo sale una vez.
+    fn take_due_alarm(&mut self) -> Option<AlarmId> {
+        let now = self.clock.elapsed();
+        let due = self.alarms.iter().filter(|(_, alarm)| alarm.at <= now);
+        let (id, _) = due.min_by_key(|(id, alarm)| (alarm.at, **id))?;
+        let id = *id;
+        self.alarms.remove(&id);
+        Some(id)
+    }
+
+    /// El próximo momento en el que pasará algo aunque nadie haga nada.
+    fn deadline(&self) -> Option<Duration> {
+        let waits = self.threads.values().filter_map(|state| match state {
+            State::Waiting { wait, .. } => wait.until(),
+            State::Runnable(_) => None,
+        });
+        waits
+            .chain(self.alarms.values().map(|alarm| alarm.at))
+            .min()
     }
 
     pub fn wait(&mut self, id: ThreadId, wait: Wait) {
@@ -322,19 +368,25 @@ impl World {
                     }
                 }
         });
-        someone_else.then(|| self.profile.slice(&mut self.schedule, self.spent))
+        let signals = self.alarms.values().filter(|alarm| alarm.breaks_in);
+        let signal = signals.map(|alarm| alarm.at).min();
+        if !someone_else && signal.is_none() {
+            return None;
+        }
+        let mut slice = self.profile.slice(&mut self.schedule, self.spent);
+        if let Some(at) = signal {
+            // Quien calcula hasta que le llegue la señal no hace nada más que mueva el reloj. Cada salto cuenta como
+            // un nanosegundo, igual que en `cut`.
+            let left = at.saturating_sub(self.clock.elapsed()).as_nanos();
+            let left = u64::try_from(left).unwrap_or(u64::MAX).max(1);
+            slice.branches = slice.branches.min(left);
+        }
+        Some(slice)
     }
 
     /// Elige a quién le toca. `yielding`: el que corría ha pedido ceder la CPU.
     pub fn next(&mut self, yielding: bool) -> Next {
-        let deadline = |world: &Self| {
-            let waits = world.threads.values().filter_map(|state| match state {
-                State::Waiting { wait, .. } => wait.until(),
-                State::Runnable(_) => None,
-            });
-            waits.min()
-        };
-        if let Some(moment) = deadline(self) {
+        if let Some(moment) = self.deadline() {
             let stall = moment.saturating_sub(self.clock.elapsed());
             if stall <= LONGEST_STALL && self.profile.wants_hurry(&mut self.schedule, self.spent) {
                 // Si nadie podía correr, el reloj habría saltado igual.
@@ -344,13 +396,29 @@ impl World {
                 self.clock.advance_to(moment);
             }
         }
+        if let Some(alarm) = self.take_due_alarm() {
+            return Next::Ring(alarm);
+        }
         let mut ready = self.ready();
-        if ready.is_empty() {
-            let Some(moment) = deadline(self) else {
-                return Next::Deadlock;
-            };
-            self.clock.advance_to(moment);
+        let only_spins = std::mem::take(&mut self.spinning)
+            && matches!(ready[..], [(id, _)] if Some(id) == self.current);
+        if (ready.is_empty() || only_spins)
+            && let Some(moment) = self.deadline()
+        {
+            // A quien espera dando vueltas a que pase el tiempo se le da a trozos: quizá esperaba otra cosa.
+            let limit = self.clock.elapsed().saturating_add(LONGEST_STALL);
+            self.clock.advance_to(if only_spins {
+                moment.min(limit)
+            } else {
+                moment
+            });
+            if let Some(alarm) = self.take_due_alarm() {
+                return Next::Ring(alarm);
+            }
             ready = self.ready();
+        }
+        if ready.is_empty() {
+            return Next::Deadlock;
         }
         let chosen = if self.profile.uses_ranks() {
             self.highest(&ready, yielding)
@@ -419,6 +487,8 @@ fn is_worth_retrying(wait: Wait, seen: u64, changes: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
     use proptest::prelude::*;
 
@@ -496,6 +566,64 @@ mod tests {
     }
 
     #[test]
+    fn an_alarm_rings_once_and_at_its_time() {
+        for seed in 0..50 {
+            let mut world = queue(seed, 1);
+            let minute = Duration::from_secs(60);
+            world.wait(0, Wait::Retry { until: None });
+            world.set_alarm(1, Some(minute * 2), false);
+            world.set_alarm(0, Some(minute), true);
+            assert_eq!(world.next(false), Next::Ring(0));
+            assert_eq!(world.clock().elapsed(), minute);
+            assert_eq!(world.next(false), Next::Ring(1));
+            assert_eq!(world.next(false), Next::Deadlock);
+            world.set_alarm(0, Some(minute * 3), true);
+            world.set_alarm(0, None, true);
+            assert_eq!(world.next(false), Next::Deadlock);
+        }
+    }
+
+    /// Un solo hilo que nunca llama al sistema: si no se le cortara, la señal no llegaría.
+    #[test]
+    fn a_signal_reaches_whoever_only_computes() {
+        for seed in 0..50 {
+            let mut world = World::new(seed);
+            world.spawn();
+            let at = Duration::from_millis(500);
+            world.set_alarm(7, Some(at), false);
+            world.next(false);
+            assert_eq!(world.slice(), None);
+            world.set_alarm(7, Some(at), true);
+            let mut turns = 0;
+            while world.next(false) != Next::Ring(7) {
+                let slice = world.slice().unwrap();
+                world.cut(slice, Reason::Spent);
+                turns += 1;
+                assert!(turns < 5000, "{seed}");
+            }
+            assert!(world.clock().elapsed() < at + Duration::from_micros(1));
+        }
+    }
+
+    #[test]
+    fn whoever_spins_alone_makes_time_pass() {
+        for seed in 0..50 {
+            let mut world = queue(seed, 1);
+            world.next(false);
+            let until = Duration::from_secs(1);
+            world.wait(1, Wait::Sleep { until });
+            let spins = (0..).take_while(|_| {
+                if let Some(slice) = world.slice() {
+                    world.cut(slice, Reason::Spinning);
+                }
+                world.next(false);
+                world.clock().elapsed() < until
+            });
+            assert!(spins.take(100).count() < 40, "{seed}");
+        }
+    }
+
+    #[test]
     fn retries_only_after_something_changed() {
         let mut world = World::new(1);
         world.spawn();
@@ -540,9 +668,16 @@ mod tests {
         let mut seen = Vec::new();
         for action in moves {
             let next = world.next(action & 0x80 != 0);
-            let Next::Run(id, _) = next else {
-                seen.push((next, None, world.clock().elapsed()));
-                break;
+            let id = match next {
+                Next::Run(id, _) => id,
+                Next::Ring(_) => {
+                    seen.push((next, None, world.clock().elapsed()));
+                    continue;
+                }
+                Next::Deadlock => {
+                    seen.push((next, None, world.clock().elapsed()));
+                    break;
+                }
             };
             let slice = world.slice();
             seen.push((next, slice, world.clock().elapsed()));
@@ -557,6 +692,7 @@ mod tests {
                 6 => slice
                     .into_iter()
                     .for_each(|slice| world.cut(slice, Reason::Spent)),
+                7 if action & 0x40 != 0 => world.set_alarm(u32::from(*action), Some(until), true),
                 _ => world.interrupt(u32::from(action / 8) % 4),
             }
         }

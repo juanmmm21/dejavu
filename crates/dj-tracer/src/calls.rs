@@ -49,6 +49,8 @@ pub enum Plan {
     Signal,
     Exit,
     Futex,
+    /// Crea, pone o consulta un temporizador.
+    Timer,
     ClockGettime,
     Gettimeofday,
     Time,
@@ -89,13 +91,16 @@ pub fn plan(call: &Call) -> Plan {
         | libc::SYS_newfstatat
         | libc::SYS_statx
         | libc::SYS_getpid
-        | libc::SYS_gettid => Plan::PassQuietly,
+        | libc::SYS_gettid
+        // Nace apagado, y quien lo enciende es `Plan::Timer`.
+        | libc::SYS_timerfd_create => Plan::PassQuietly,
         libc::SYS_poll => Plan::Poll(Limit::Milliseconds(2)),
         libc::SYS_epoll_wait | libc::SYS_epoll_pwait => Plan::Poll(Limit::Milliseconds(3)),
         libc::SYS_ppoll => Plan::Poll(Limit::Timespec(2)),
         libc::SYS_epoll_pwait2 => Plan::Poll(Limit::Timespec(3)),
         libc::SYS_select => Plan::Poll(Limit::Timeval(4)),
         libc::SYS_pselect6 => Plan::Poll(Limit::Timespec(4)),
+        libc::SYS_rt_sigtimedwait => Plan::Poll(Limit::Timespec(2)),
         libc::SYS_kill
         | libc::SYS_tkill
         | libc::SYS_tgkill
@@ -126,13 +131,17 @@ pub fn plan(call: &Call) -> Plan {
         libc::SYS_getcpu => Plan::Cpu,
         libc::SYS_times => Plan::Times,
         libc::SYS_sysinfo => Plan::Sysinfo,
-        // Apagar una alarma que nunca se pudo poner no necesita nada.
-        libc::SYS_alarm if call.argument(0) == 0 => Plan::Nothing,
-        libc::SYS_alarm
-        | libc::SYS_setitimer
+        libc::SYS_timerfd_settime
+        | libc::SYS_timerfd_gettime
         | libc::SYS_timer_create
-        | libc::SYS_timerfd_create
-        | libc::SYS_io_uring_setup
+        | libc::SYS_timer_settime
+        | libc::SYS_timer_gettime
+        | libc::SYS_timer_getoverrun
+        | libc::SYS_timer_delete
+        | libc::SYS_setitimer
+        | libc::SYS_getitimer
+        | libc::SYS_alarm => Plan::Timer,
+        libc::SYS_io_uring_setup
         | libc::SYS_perf_event_open
         | libc::SYS_ptrace
         | libc::SYS_clock_settime
@@ -239,7 +248,19 @@ pub fn name(number: i64) -> String {
         libc::SYS_alarm => "alarm",
         libc::SYS_setitimer => "setitimer",
         libc::SYS_timer_create => "timer_create",
+        libc::SYS_timer_settime => "timer_settime",
+        libc::SYS_timer_gettime => "timer_gettime",
+        libc::SYS_timer_getoverrun => "timer_getoverrun",
+        libc::SYS_timer_delete => "timer_delete",
         libc::SYS_timerfd_create => "timerfd_create",
+        libc::SYS_timerfd_settime => "timerfd_settime",
+        libc::SYS_timerfd_gettime => "timerfd_gettime",
+        libc::SYS_getitimer => "getitimer",
+        libc::SYS_pause => "pause",
+        libc::SYS_rt_sigsuspend => "rt_sigsuspend",
+        libc::SYS_rt_sigtimedwait => "rt_sigtimedwait",
+        libc::SYS_rt_sigreturn => "rt_sigreturn",
+        libc::SYS_signalfd4 => "signalfd4",
         libc::SYS_io_uring_setup => "io_uring_setup",
         libc::SYS_perf_event_open => "perf_event_open",
         libc::SYS_ptrace => "ptrace",
@@ -337,6 +358,60 @@ pub fn timespec(time: Duration) -> [u8; 16] {
     pair(time.as_secs(), time.subsec_nanos().into())
 }
 
+/// En qué cuentan las fracciones de segundo las dos familias de llamadas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    Nanoseconds,
+    Microseconds,
+}
+
+/// Un `itimerspec` o un `itimerval` de otro proceso: cada cuánto vence y cuánto falta para la primera vez.
+pub fn read_times(pid: i32, address: u64, unit: Unit) -> io::Result<(Duration, Duration)> {
+    let scale = match unit {
+        Unit::Nanoseconds => 1,
+        Unit::Microseconds => 1000,
+    };
+    let read = |address| {
+        let (seconds, rest) = read_pair(pid, address)?;
+        duration(seconds, rest, scale)
+    };
+    Ok((read(address)?, read(address.wrapping_add(16))?))
+}
+
+/// Lo contrario de [`read_times`].
+pub fn times(interval: Duration, left: Duration, unit: Unit) -> [u8; 32] {
+    let one = |time: Duration| match unit {
+        Unit::Nanoseconds => timespec(time),
+        // Redondeado hacia arriba: un cero querría decir que está apagado.
+        Unit::Microseconds => {
+            let time = time.saturating_add(Duration::from_nanos(999));
+            pair(time.as_secs(), time.subsec_micros().into())
+        }
+    };
+    let mut bytes = [0; 32];
+    bytes[..16].copy_from_slice(&one(interval));
+    bytes[16..].copy_from_slice(&one(left));
+    bytes
+}
+
+/// Lo que contesta una llamada de [`Plan::Poll`] cuando no hay nada.
+pub fn nothing(call: &Call) -> i64 {
+    match call.number() {
+        libc::SYS_rt_sigtimedwait => -i64::from(libc::EAGAIN),
+        _ => 0,
+    }
+}
+
+/// Dónde están las señales que tapa la llamada mientras espera, si el kernel no mira por su cuenta si ha llegado
+/// alguna cuando se le pide que no espere nada.
+pub fn mask(call: &Call) -> Option<u64> {
+    let waits = matches!(
+        call.number(),
+        libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2
+    );
+    Some(call.argument(4)).filter(|address| waits && *address != 0)
+}
+
 impl Limit {
     /// Cuánto pide esperar; nada, para siempre.
     pub fn read(self, pid: i32, call: &Call) -> io::Result<Option<Duration>> {
@@ -382,5 +457,19 @@ mod tests {
             assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
         }
         assert!(duration(0, 1_000_000, 1000).is_err());
+    }
+
+    #[test]
+    fn a_little_time_left_is_never_nothing() {
+        let little = Duration::from_nanos(1);
+        let last = |unit| {
+            i64::from_ne_bytes(
+                times(Duration::ZERO, little, unit)[24..]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(last(Unit::Nanoseconds), 1);
+        assert_eq!(last(Unit::Microseconds), 1);
     }
 }

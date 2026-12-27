@@ -75,6 +75,18 @@ impl Signals {
         self.caught >> (signal - 1) & 1 != 0
     }
 
+    pub fn blocks(self, signal: i32) -> bool {
+        self.blocked >> (signal - 1) & 1 != 0
+    }
+
+    /// Como si en vez de las suyas tuviera tapadas las de `mask`, que es lo que hacen algunas llamadas mientras esperan.
+    pub fn under(self, mask: u64) -> Self {
+        Self {
+            blocked: mask,
+            ..self
+        }
+    }
+
     /// Si ya lo han matado y aún no lo sabe.
     pub fn is_doomed(self) -> bool {
         (self.own | self.shared) >> (libc::SIGKILL - 1) & 1 != 0
