@@ -25,6 +25,7 @@ dejavu: seed 6: exited with code 1 (262 steps, 3 threads, fingerprint 91c13db204
 - **`dejavu hunt`** tries seeds, several machines at a time, until one makes the program fail: a bad exit code, a signal, a deadlock or a run that never ends. Before giving you a seed, it replays it.
 - **`dejavu run --seed N`** repeats that run. With `--log`, it prints every system call, thread switch and signal, in order.
 - **`dejavu futures --seed N --at STEP`** freezes that run after some steps and goes on from there many times, each with a different future. It counts how many fail, so you can see whether the bug could still be avoided at that point.
+- **`dejavu last-chance --seed N`** finds the last step of a failing run from which some future still ends well. Whatever the seed did next is what doomed it.
 - **`dejavu check`** runs each seed twice and compares every step. If they differ, it says where, and `--context N` shows the steps before. With `--at STEP`, the second run is frozen halfway, after that many steps, and goes on in a clone of the machine: it has to end exactly like the one that never stopped.
 
 ```console
@@ -37,7 +38,23 @@ future 6 makes it fail: exited with code 1
 replayed with --seed 6 --at 240 --future 6, and it failed again step by step
 ```
 
-From step 245, all 1,000 fail: the money is already lost. `dejavu run` takes the same three numbers to repeat one of those futures.
+`dejavu run` takes the same three numbers to repeat one of those futures. To find the step where the money is lost for good:
+
+```console
+$ dejavu last-chance --seed 6 -- ./bank
+dejavu: step 0: future 0 ends well
+dejavu: step 131: future 0 ends well
+...
+dejavu: step 242: future 1 ends well
+...
+dejavu: 13 steps looked at in 25.1 s
+seed 6 makes it fail: exited with code 1 (262 steps)
+the last chance is step 242: from there, future 1 ends well
+from step 243 on, none was found: 1000 futures tried from each step looked at
+replayed with --seed 6 --at 242 --future 1, and it ended well again step by step
+```
+
+It searches by halves, so long runs need few steps, and then looks further ahead in case it gave one up too soon. Steps with a way out are settled by the first future that ends well; `--futures` sets how many have to fail to give one up.
 
 It works with ordinary binaries, such as the test executables that `cargo test --no-run` leaves behind. The program and its libraries are copied into the machine; anything else it needs, like data files or other programs, is added with `--with PATH`. If the program looks for another one that is missing, dejavu names it.
 
@@ -65,6 +82,8 @@ These small programs run at 260 to 290 seeds per second, and futures from a froz
 
 In the tests of two real projects it has found four bugs so far: a file lock that stayed held because a process being launched at that moment inherited it, a command that removes every lock and missed one that was being renewed, a change that did not always reach the other side of a synchronization, and a test that depended on the date of `/tmp`. Knowing where to look, three of them were then seen without dejavu too. The log of the failing run shows each one step by step.
 
+`last-chance` was tried on the first of them, a run of 6,172 steps. In 138 seconds, with 60 futures per step, it pointed at the exact call that asks for the lock and finds it still held by the process being launched.
+
 ## Limits
 
 - It finds bugs of **order, time and randomness**. Threads never run truly at the same time, so a bug that only exists because two processors see memory in a different order will not appear.
@@ -72,6 +91,7 @@ In the tests of two real projects it has found four bugs so far: a file lock tha
 - The network inside is only the loopback.
 - Ryzen processors sometimes count too many branches in code full of atomic instructions. dejavu detects when that could have happened and repeats the run until two agree.
 - The share of futures that fail is not the chance of failing on a normal computer: dejavu looks for extreme schedules on purpose.
+- The step given by `last-chance` does have a way out, because dejavu shows it. That there is none later is what the futures it tried say, not a proof.
 - Seeds and futures are only good for the same version of dejavu, of the program and of its libraries.
 
 ---
@@ -104,7 +124,7 @@ Useful options: `--with PATH` copies a file or directory, `-e NAME=value` sets a
 
 To go on hunting for a while, `--limit SECONDS` tries as many seeds as fit in that time and skips the ones that are too slow.
 
-`hunt` and `futures` exit with 0 if nothing failed, 1 if something did and 125 if dejavu itself could not do its work.
+`hunt`, `futures` and `last-chance` exit with 0 if nothing failed, 1 if something did and 125 if dejavu itself could not do its work.
 
 ### Patrols
 
