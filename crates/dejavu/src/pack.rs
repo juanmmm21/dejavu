@@ -58,6 +58,11 @@ pub fn find(program: &str) -> Result<PathBuf> {
 /// La usan muchos programas sin decirlo, para lanzar a otros.
 const SHELL: &str = "/bin/sh";
 
+/// La carga la propia libc la primera vez que un hilo acaba con `pthread_exit`, y `ldd` no la nombra. Sin ella
+/// mata al programa.
+const UNWINDER: &str = "libgcc_s.so.1";
+const LIBC: &str = "libc.so.6";
+
 /// El programa y lo que se haya pedido aparte, con las carpetas ya recorridas y las bibliotecas de todos.
 pub fn files(program: &Path, extra: &[PathBuf]) -> Result<BTreeSet<PathBuf>> {
     let mut found = BTreeSet::from([program.to_owned()]);
@@ -74,7 +79,17 @@ pub fn files(program: &Path, extra: &[PathBuf]) -> Result<BTreeSet<PathBuf>> {
             all.extend(libraries(path)?);
         }
     }
+    all.extend(unwinder(&all));
     Ok(all)
+}
+
+/// Está siempre al lado de la libc; un programa estático no trae ninguna y no la necesita.
+fn unwinder(found: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+    found
+        .iter()
+        .filter(|path| path.ends_with(LIBC))
+        .map(|libc| libc.with_file_name(UNWINDER))
+        .find(|path| path.exists())
 }
 
 /// Un ELF que se pueda ejecutar.
@@ -151,6 +166,18 @@ mod tests {
         assert_eq!(parse_ldd("\tstatically linked\n"), Ok(vec![]));
         let missing = parse_ldd("\tlibx.so.1 => not found\n");
         assert_eq!(missing, Err("libx.so.1".to_owned()));
+    }
+
+    #[test]
+    fn adds_the_library_that_libc_loads_by_itself() {
+        let place = tempfile::tempdir().unwrap();
+        let [libc, unwinding] = [LIBC, UNWINDER].map(|name| place.path().join(name));
+        std::fs::write(&libc, "").unwrap();
+        let found = BTreeSet::from([libc]);
+        assert_eq!(unwinder(&found), None);
+        std::fs::write(&unwinding, "").unwrap();
+        assert_eq!(unwinder(&found), Some(unwinding));
+        assert_eq!(unwinder(&BTreeSet::new()), None);
     }
 
     #[test]

@@ -211,6 +211,15 @@ fn a_new_process_that_spins_from_the_start_gives_the_cpu_back() {
     assert!(output.status.success(), "{}{errors}", text(&output));
 }
 
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_thread_can_end_with_pthread_exit() {
+    let program = compiled("quitter");
+    let output = dejavu_with("run", &[], &[program.as_os_str()]);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}{errors}", text(&output));
+}
+
 /// Cada clon se pone en hora al nacer, y esa hora no puede acabar en las fechas de los ficheros. Con una llamada al
 /// sistema de por medio no se notaría, así que escribe sin hacer ninguna.
 #[test]
