@@ -194,3 +194,56 @@ fn a_run_that_ends_before_the_step_is_said() {
     assert!(output.status.success());
     assert!(text(&output).contains("1 of them ended before that step"));
 }
+
+/// Cuántos de 40 futuros de ese paso fallan.
+fn failing_futures(sample: &str, seed: &str, step: u32) -> u32 {
+    let step = step.to_string();
+    let options = ["--seed", seed, "--at", &step, "--futures", "40"];
+    let output = dejavu("futures", &options, sample);
+    let said = text(&output);
+    if said.contains("none of the 40 futures") {
+        assert_eq!(output.status.code(), Some(0), "{said}");
+        return 0;
+    }
+    assert_eq!(output.status.code(), Some(1), "{said}");
+    assert!(said.contains("it failed again step by step"), "{said}");
+    let line = said.lines().find(|line| line.contains(" of 40 futures"));
+    let (count, _) = line.unwrap().split_once(' ').unwrap();
+    count.parse().unwrap()
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_bug_can_be_avoided_until_it_cannot() {
+    let seed = hunt("philosophers", "5000", "deadlock");
+    let run = dejavu("run", &["--seed", &seed], "philosophers");
+    let said = String::from_utf8_lossy(&run.stderr).into_owned();
+    let (_, end) = said.rsplit_once('(').unwrap();
+    let steps: u32 = end.split_once(' ').unwrap().0.parse().unwrap();
+    assert!(failing_futures("philosophers", &seed, 0) < 40);
+    assert_eq!(failing_futures("philosophers", &seed, steps - 1), 40);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_future_repeats_and_another_is_different() {
+    let run = |future| {
+        let options = ["--seed", "3", "--at", "300", "--future", future];
+        let output = dejavu("run", &options, "everything");
+        assert!(output.status.success());
+        output
+    };
+    let [one, again, other] = ["5", "5", "6"].map(run);
+    assert_eq!(one.stdout, again.stdout);
+    assert_eq!(one.stderr, again.stderr);
+    assert_ne!(one.stdout, other.stdout);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_seed_that_ends_before_the_step_has_no_futures() {
+    let output = dejavu("futures", &["--seed", "0", "--at", "100000"], "bank");
+    assert_eq!(output.status.code(), Some(125));
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("seed 0 ends before step 100000"), "{said}");
+}
