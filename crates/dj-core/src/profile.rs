@@ -1,5 +1,6 @@
 use crate::Rng;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// El carácter de una semilla. Unos fallos piden cambiar de hilo a cada paso y otros dejar que uno corra mucho
 /// rato: en vez de un término medio, cada semilla va a un extremo distinto.
@@ -50,11 +51,18 @@ const CALLS_PER_CUT: u64 = 8;
 const PATIENT: u64 = 1 << 32;
 const SHORTEST: u64 = 3;
 
+/// Lo que se puede adelantar el reloj de entrada, en total, y lo que paga cada llamada al sistema. Pasado eso los
+/// adelantos son cada vez más raros. Sin este límite, un programa con muchas esperas cortas veía pasar minutos sin
+/// haber podido hacer casi nada, y fallaba por tiempo como no lo haría en ningún ordenador.
+const FREE_STALL: Duration = Duration::from_secs(1);
+const STALL_PER_CALL: Duration = Duration::from_micros(20);
+
 /// Lo que ha gastado un programa hasta ahora.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Spent {
     calls: u64,
     cuts: u64,
+    stalled: Duration,
 }
 
 impl Spent {
@@ -64,6 +72,18 @@ impl Spent {
 
     pub fn cut(&mut self, slice: Slice, reason: Reason) {
         self.cuts += u64::from(!slice.patient && reason == Reason::Spent);
+    }
+
+    /// El reloj se ha adelantado con hilos aún por correr.
+    pub fn stall(&mut self, by: Duration) {
+        self.stalled = self.stalled.saturating_add(by);
+    }
+
+    /// Cuántas veces se ha gastado ya todo lo que se podía adelantar.
+    fn stall_debt(self) -> u32 {
+        let earned = STALL_PER_CALL.as_nanos() * u128::from(self.calls);
+        let debt = self.stalled.as_nanos() / (FREE_STALL.as_nanos() + earned);
+        u32::try_from(debt).unwrap_or(u32::MAX)
     }
 }
 
@@ -87,8 +107,8 @@ impl Profile {
         rng.one_in(self.switch)
     }
 
-    pub fn wants_hurry(&self, rng: &mut Rng) -> bool {
-        rng.one_in(self.hurry)
+    pub fn wants_hurry(&self, rng: &mut Rng, spent: Spent) -> bool {
+        rng.one_in(self.hurry << spent.stall_debt().min(20))
     }
 
     pub fn slice(&self, rng: &mut Rng, spent: Spent) -> Slice {

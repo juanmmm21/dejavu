@@ -334,11 +334,15 @@ impl World {
             });
             waits.min()
         };
-        if let Some(moment) = deadline(self)
-            && moment.saturating_sub(self.clock.elapsed()) <= LONGEST_STALL
-            && self.profile.wants_hurry(&mut self.schedule)
-        {
-            self.clock.advance_to(moment);
+        if let Some(moment) = deadline(self) {
+            let stall = moment.saturating_sub(self.clock.elapsed());
+            if stall <= LONGEST_STALL && self.profile.wants_hurry(&mut self.schedule, self.spent) {
+                // Si nadie podía correr, el reloj habría saltado igual.
+                if !self.ready().is_empty() {
+                    self.spent.stall(stall);
+                }
+                self.clock.advance_to(moment);
+            }
         }
         let mut ready = self.ready();
         if ready.is_empty() {
@@ -652,6 +656,29 @@ mod tests {
             }
             assert!(turns.iter().all(|turns| *turns > 300), "{seed}: {turns:?}");
         }
+    }
+
+    /// Un hilo que trabaja sin parar y otro que solo hace esperas de 5 ms, como los de Python con su cerrojo.
+    #[test]
+    fn many_short_timeouts_do_not_run_the_clock_away() {
+        const CALLS: u32 = 60_000;
+        let mut hurried = 0;
+        for seed in 0..100 {
+            let mut world = World::new(seed);
+            let (sleeper, _busy) = (world.spawn(), world.spawn());
+            for _ in 0..CALLS {
+                if !world.is_waiting(sleeper) {
+                    let until = world.clock().elapsed() + Duration::from_millis(5);
+                    world.wait(sleeper, Wait::Sleep { until });
+                }
+                world.next(false);
+                world.called_system();
+            }
+            let elapsed = world.clock().elapsed();
+            assert!(elapsed < Duration::from_secs(15), "{seed}: {elapsed:?}");
+            hurried += u32::from(elapsed > Duration::from_secs(1));
+        }
+        assert!(hurried > 20, "{hurried}");
     }
 
     #[test]
