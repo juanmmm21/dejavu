@@ -1,6 +1,6 @@
 //! Lo que `/proc` cuenta del ordenador y de cada proceso, sin lo que cambia de una vez a otra.
 
-use dj_core::{MONOTONIC_START, REALTIME_START};
+use dj_core::MONOTONIC_START;
 use std::time::Duration;
 
 /// Memoria total y libre: cifras redondas, porque las de verdad cambian solas.
@@ -18,12 +18,13 @@ const START: usize = 22;
 const STATE: usize = 3;
 
 /// Ficheros iguales para todos y durante toda la ejecución, con su ruta dentro de `/proc`.
-pub fn fixed(cpus: u32) -> [(&'static str, String); 5] {
+/// `date` es la que ve el programa al empezar.
+pub fn fixed(cpus: u32, date: u64) -> [(&'static str, String); 5] {
     let start = MONOTONIC_START.as_secs();
     let idle = MONOTONIC_START.as_secs() * u64::from(cpus);
     let zeros = " 0 0 0 0 0 0 0 0 0 0\n";
     let each: String = (0..cpus).map(|cpu| format!("cpu{cpu}{zeros}")).collect();
-    let boot = REALTIME_START.as_secs() - start;
+    let boot = date.saturating_sub(start);
     let (total, free) = (MEMORY >> 10, FREE_MEMORY >> 10);
     [
         ("uptime", format!("{start}.00 {idle}.00\n")),

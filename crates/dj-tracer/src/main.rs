@@ -20,6 +20,7 @@ use stage::Stage;
 use std::error::Error;
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::time::Duration;
 use tracer::Tracer;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -67,7 +68,7 @@ fn follow<T>(
     settings: &Settings,
     drive: impl FnOnce(&mut dyn FnMut(Order) -> Result<Answer>) -> Result<T>,
 ) -> Result<T> {
-    let mut world = World::new(settings.seed);
+    let mut world = World::new(settings.seed).starting(Duration::from_secs(settings.date));
     let Stage {
         program,
         doorbell,

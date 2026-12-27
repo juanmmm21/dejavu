@@ -96,6 +96,8 @@ pub struct Settings {
     pub max_steps: u64,
     /// Procesadores que cree tener el programa. De verdad solo hay uno.
     pub cpus: u32,
+    /// Fecha que ve al empezar, en segundos desde 1970.
+    pub date: u64,
     pub log: bool,
     /// Pararlo cuando lleve estos turnos, para poder congelar la máquina.
     pub pause_at: Option<u64>,

@@ -95,6 +95,23 @@ fn a_seed_that_loses_money_always_loses_the_same() {
 
 #[test]
 #[ignore = "needs /dev/kvm"]
+fn the_program_starts_on_the_day_it_is_told() {
+    let day = |options: &[&str], arguments: &[&str]| {
+        let mut program: Vec<&OsStr> = vec!["/usr/bin/date".as_ref()];
+        program.extend(arguments.iter().map(OsStr::new));
+        let output = dejavu_with("run", options, &program);
+        assert!(output.status.success(), "{output:?}");
+        text(&output)
+    };
+    // La del reloj y la de un fichero que ya estaba.
+    for arguments in [&["-u", "+%F"][..], &["-u", "-r", "/usr/bin/date", "+%F"]] {
+        assert_eq!(day(&[], arguments), "2026-01-01\n");
+        assert_eq!(day(&["--date", "2031-05-06"], arguments), "2031-05-06\n");
+    }
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
 fn finds_a_deadlock() {
     hunt("philosophers", "5000", "deadlock");
 }

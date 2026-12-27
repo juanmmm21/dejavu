@@ -1,3 +1,4 @@
+mod date;
 mod explain;
 mod lab;
 mod pack;
@@ -65,6 +66,9 @@ struct MachineArgs {
     /// Processors the program believes it has
     #[arg(long, default_value_t = 4)]
     cpus: u32,
+    /// Day on which the program starts
+    #[arg(long, value_name = "YYYY-MM-DD", default_value = "2026-01-01", value_parser = date::seconds)]
+    date: u64,
     /// Give up on a run after this many scheduling steps
     #[arg(long, default_value_t = 1_000_000)]
     max_steps: u64,
@@ -263,6 +267,7 @@ impl MachineArgs {
             jobs,
             moments,
             cpus: self.cpus,
+            date: self.date,
             max_steps: self.max_steps,
             timeout: Duration::from_secs(self.timeout),
             files: &self.files,

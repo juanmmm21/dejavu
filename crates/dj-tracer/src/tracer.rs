@@ -10,8 +10,8 @@ use crate::stage::Gate;
 use crate::status::{self, Signals};
 use crate::watch::Watch;
 use dj_core::{
-    Act, FileTimes, Fingerprint, FutexKey, MONOTONIC_START, Next, Order, Outcome, REALTIME_START,
-    Report, Settings, Sight, Slice, Stance, ThreadId, Wait, Wake, World,
+    Act, FileTimes, Fingerprint, FutexKey, Next, Order, Outcome, Report, Settings, Sight, Slice,
+    Stance, ThreadId, Wait, Wake, World,
 };
 use dj_sys::{Counter, Doorbell, Resume, Status, Stop, SyscallStop};
 use std::collections::{BTreeMap, BTreeSet};
@@ -181,7 +181,7 @@ impl<'a> Tracer<'a> {
             main,
             memories: 0,
             fingerprint: Fingerprint::default(),
-            file_times: FileTimes::default(),
+            file_times: FileTimes::new(Duration::from_secs(settings.date)),
             ports: Ports::new(),
             steps: 0,
             cuts: 0,
@@ -790,7 +790,7 @@ impl<'a> Tracer<'a> {
         let absolute = clock.is_some() && call.argument(1) & 1 != 0;
         let until = if absolute {
             let realtime = clock.is_some_and(|index| call.argument(index) == 0);
-            since_start(wanted, realtime)
+            self.world.clock().since_start(wanted, realtime)
         } else {
             self.world.clock().elapsed().saturating_add(wanted)
         };
@@ -908,7 +908,7 @@ impl<'a> Tracer<'a> {
         } else {
             let wanted = calls::read_timespec(tid, call.argument(3))?;
             Some(if absolute {
-                since_start(wanted, realtime)
+                self.world.clock().since_start(wanted, realtime)
             } else {
                 self.world.clock().elapsed().saturating_add(wanted)
             })
@@ -1582,16 +1582,6 @@ fn creates(call: &Call) -> bool {
     )
 }
 
-/// Un momento de los relojes del programa, contado desde que empezó.
-fn since_start(moment: Duration, realtime: bool) -> Duration {
-    let start = if realtime {
-        REALTIME_START
-    } else {
-        MONOTONIC_START
-    };
-    moment.saturating_sub(start)
-}
-
 /// `FUTEX_WAKE_OP`: el valor nuevo de la segunda dirección y si hay que despertar también allí.
 fn wake_op(encoded: u32, old: u32) -> (u32, bool) {
     // Los dos operandos son de 12 bits con signo.
@@ -1633,13 +1623,5 @@ mod tests {
         assert_eq!(wake_op(encode(0, 4, 0, 1), 1), (0, false));
         assert_eq!(wake_op(encode(1, 0, u32::MAX, 5), 5), (4, true));
         assert_eq!(wake_op(encode(8 | 2, 1, 3, 0), 1), (9, true));
-    }
-
-    #[test]
-    fn counts_moments_from_the_start() {
-        let minute = Duration::from_secs(60);
-        assert_eq!(since_start(MONOTONIC_START + minute, false), minute);
-        assert_eq!(since_start(REALTIME_START + minute, true), minute);
-        assert_eq!(since_start(Duration::ZERO, true), Duration::ZERO);
     }
 }

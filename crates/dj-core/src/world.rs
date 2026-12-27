@@ -177,6 +177,13 @@ impl World {
         self.born
     }
 
+    /// Lo mismo, pero empezando en esa fecha. No cambia ninguna decisión.
+    #[must_use]
+    pub fn starting(mut self, date: Duration) -> Self {
+        self.clock = Clock::starting(date);
+        self
+    }
+
     #[must_use]
     pub fn clock(&self) -> Clock {
         self.clock

@@ -1,4 +1,3 @@
-use crate::REALTIME_START;
 use std::time::Duration;
 
 /// Año 2200. El kernel no deja poner el reloj mucho más allá, y ningún programa pone fechas así a sus ficheros.
@@ -16,15 +15,15 @@ pub struct FileTimes {
     opened: Vec<Duration>,
 }
 
-impl Default for FileTimes {
-    fn default() -> Self {
+impl FileTimes {
+    /// `start` es la fecha del programa al empezar, y la de todo lo que ya estaba.
+    #[must_use]
+    pub fn new(start: Duration) -> Self {
         Self {
-            opened: vec![REALTIME_START],
+            opened: vec![start],
         }
     }
-}
 
-impl FileTimes {
     /// El hueco de lo que ya estaba antes de empezar.
     pub const BEFORE: Duration = ERA;
 
@@ -54,10 +53,11 @@ impl FileTimes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::REALTIME_START;
 
     #[test]
     fn a_date_is_the_moment_its_slot_was_opened() {
-        let mut times = FileTimes::default();
+        let mut times = FileTimes::new(REALTIME_START);
         let (one, other) = (
             Duration::new(1_800_000_000, 5),
             Duration::new(1_800_000_001, 6),
@@ -79,7 +79,7 @@ mod tests {
 
     #[test]
     fn dates_set_by_the_program_stay() {
-        let times = FileTimes::default();
+        let times = FileTimes::new(REALTIME_START);
         for date in [0, 1_700_000_000, 1_767_225_600, 9_000_000_000] {
             assert_eq!(times.translate(Duration::from_secs(date)), None);
         }

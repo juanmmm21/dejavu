@@ -95,6 +95,7 @@ pub struct Plan<'a> {
     /// Máquinas que además se tendrán congeladas a mitad de una ejecución.
     pub moments: usize,
     pub cpus: u32,
+    pub date: u64,
     pub max_steps: u64,
     pub timeout: Duration,
     pub files: &'a [PathBuf],
@@ -181,6 +182,7 @@ impl Lab {
             seed: 0,
             max_steps: plan.max_steps,
             cpus: plan.cpus,
+            date: plan.date,
             log: false,
             margin: 0,
             pause_at: None,
