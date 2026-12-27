@@ -1,0 +1,60 @@
+--- a/arch/x86/kernel/traps.c
++++ b/arch/x86/kernel/traps.c
+@@ -789,6 +789,47 @@
+ 	force_sig(SIGSEGV);
+ }
+ 
++static bool step_to_next_branch(struct pt_regs *regs);
++
++/*
++ * dejavu: programs are told that the processor has no RDRAND or RDSEED, whose
++ * answers cannot be repeated. CPUID faults in user mode and is answered here,
++ * so the tracer never sees it.
++ */
++static int __init hide_random_instructions(void)
++{
++	if (wrmsrq_safe(MSR_MISC_FEATURES_ENABLES,
++			MSR_MISC_FEATURES_ENABLES_CPUID_FAULT))
++		pr_warn("dejavu: cannot hide RDRAND from programs\n");
++	return 0;
++}
++late_initcall(hide_random_instructions);
++
++static bool answer_cpuid(struct pt_regs *regs)
++{
++	u8 code[2];
++	u32 leaf = regs->ax, subleaf = regs->cx;
++	u32 eax, ebx, ecx, edx;
++
++	if (copy_from_user(code, (void __user *)regs->ip, sizeof(code)) ||
++	    code[0] != 0x0f || code[1] != 0xa2)
++		return false;
++	cpuid_count(leaf, subleaf, &eax, &ebx, &ecx, &edx);
++	if (leaf == 1)
++		ecx &= ~BIT(30);
++	else if (leaf == 7 && subleaf == 0)
++		ebx &= ~BIT(18);
++	regs->ax = eax;
++	regs->bx = ebx;
++	regs->cx = ecx;
++	regs->dx = edx;
++	regs->ip += 2;
++	/* There is no trap after an instruction that did not really run. */
++	if ((regs->flags & X86_EFLAGS_TF) && !step_to_next_branch(regs))
++		send_sigtrap(regs, 0, TRAP_TRACE);
++	return true;
++}
++
+ DEFINE_IDTENTRY_ERRORCODE(exc_general_protection)
+ {
+ 	char desc[sizeof(GPFSTR) + 50 + 2*sizeof(unsigned long) + 1] = GPFSTR;
+@@ -800,6 +841,9 @@
+ 
+ 	cond_local_irq_enable(regs);
+ 
++	if (user_mode(regs) && answer_cpuid(regs))
++		goto exit;
++
+ 	if (static_cpu_has(X86_FEATURE_UMIP)) {
+ 		if (user_mode(regs) && fixup_umip_exception(regs))
+ 			goto exit;
