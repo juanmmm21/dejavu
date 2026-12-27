@@ -165,7 +165,7 @@ FAILED   notes.lib.notes with seed 122
 repeat it with: dejavu run --seed 122 ...
 ```
 
-It builds the tests in its own directory and remembers the last seed of each one, so every patrol tries new ones. A test that fails with every seed is not reported as a bug, because the machine probably lacks something it needs. It exits with 1 only for failures that repeat, which makes it easy to run from a timer.
+It builds the tests in its own directory and remembers the last seed of each one, so every patrol tries new ones. A test program that is too slow to run whole is split, and its tests go one by one from then on. A test that fails with every seed is not reported as a bug, because the machine probably lacks something it needs. It exits with 1 only for failures that repeat, which makes it easy to run from a timer.
 
 ## Repository layout
 
