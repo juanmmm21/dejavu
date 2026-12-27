@@ -21,17 +21,18 @@ registro había que comparar llamadas al sistema a mano, y un cruce entre dos in
   instrucciones por turno y 100.000 en total, y si se pasa se dice.
 - **Mirar no puede cambiar nada.** Los saltos que se siguen uno a uno se descuentan de lo que le queda al hilo, así que el
   corte cae en el mismo sitio. La huella se compara con la de la búsqueda, y si no coincide se avisa.
-- **Comprobado con el fallo real del cerrojo de vault-sync**, semilla 62, 7062 pasos, 137 s con 60 futuros por paso y 10 máquinas:
+- **Comprobado con el fallo real del cerrojo de vault-sync**, semilla 122, 6172 pasos, 142 s con 60 futuros por paso y 10 máquinas:
   señala el `flock` que falla y la línea de otro fichero desde la que se estaba lanzando un proceso.
 - El texto de una línea solo se enseña si el fichero no ha cambiado desde que se compiló el programa.
 
-## El primer turno de un hilo
+## El primer turno del programa
 
-Al probarlo, una semilla mirada de cerca se separaba de la normal. Un hilo recién creado empieza saliendo de la llamada que
-lo creó. Corriendo con el contador, esa salida era un turno entero; yendo paso a paso no se veía. Cuál de las dos cosas se
-hacía dependía de lo que se hubiera retrasado antes el contador, que es del momento real. Sin mirar de cerca no se ha llegado
-a ver (3000 semillas dos veces), pero podía pasar. Ahora es siempre un turno entero, y por eso las semillas de versiones
-anteriores ya no hacen lo mismo.
+Al probarlo, una semilla mirada de cerca se separaba de la normal. Al programa se le para dentro de su `exec`, y lo primero
+que hace es salir de él. Corriendo hasta la siguiente llamada, esa salida era un turno entero; yendo instrucción a instrucción
+no se veía. Ahora es siempre un turno entero.
+
+Solo vale para ese primer hilo. Los que nacen después ya han salido de la llamada que los creó cuando se les para: tratarlos
+igual los dejaba correr sin límite, y uno que esperase dando vueltas desde el principio no soltaba nunca la CPU.
 
 ## Consecuencias
 

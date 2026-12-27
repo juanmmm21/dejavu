@@ -99,15 +99,15 @@ On a Ryzen 7 7700X with Linux 7.0 and 16 machines at a time, December 2026:
 
 | Sample | Bug | Seeds that hit it |
 | :--- | :--- | ---: |
-| `bank` | Read and write without a lock | 26 of 5,000 |
-| `lost-wakeup` | A notification sent before anyone waits for it | 5 of 5,000 |
-| `philosophers` | Two locks taken in opposite order | 4 of 2,000 |
+| `bank` | Read and write without a lock | 21 of 5,000 |
+| `lost-wakeup` | A notification sent before anyone waits for it | 4 of 5,000 |
+| `philosophers` | Two locks taken in opposite order | 8 of 2,000 |
 
 These small programs run at 250 to 290 seeds per second, and futures from a frozen step at a similar rate. Larger ones are slower than outside: around 20 to 30 times in most of the test suites measured, and up to 180 in the worst.
 
 In the tests of two real projects it has found four bugs so far: a file lock that stayed held because a process being launched at that moment inherited it, a command that removes every lock and missed one that was being renewed, a change that did not always reach the other side of a synchronization, and a test that depended on the date of `/tmp`. Knowing where to look, three of them were then seen without dejavu too. The log of the failing run shows each one step by step.
 
-`explain` was tried on the first of them, a run of 7,062 steps. In 137 seconds, with 60 futures per step, it showed the thread that asks for the lock and is refused, and the line of another file where a process was being launched at that moment. In the future that ends well, that process gets to its `execve` first and the lock is free.
+`explain` was tried on the first of them, a run of 6,172 steps. In 142 seconds, with 60 futures per step, it showed the thread that asks for the lock and is refused, and the line of another file where a process was being launched at that moment. In the future that ends well, that process gets to its `execve` first and the lock is free.
 
 ## Limits
 
