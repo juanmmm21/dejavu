@@ -24,7 +24,20 @@ dejavu: seed 6: exited with code 1 (262 steps, 3 threads, fingerprint 91c13db204
 
 - **`dejavu hunt`** tries seeds, several machines at a time, until one makes the program fail: a bad exit code, a signal, a deadlock or a run that never ends. Before giving you a seed, it replays it.
 - **`dejavu run --seed N`** repeats that run. With `--log`, it prints every system call, thread switch and signal, in order.
+- **`dejavu futures --seed N --at STEP`** freezes that run after some steps and goes on from there many times, each with a different future. It counts how many fail, so you can see whether the bug could still be avoided at that point.
 - **`dejavu check`** runs each seed twice and compares every step. If they differ, it says where, and `--context N` shows the steps before. With `--at STEP`, the second run is frozen halfway, after that many steps, and goes on in a clone of the machine: it has to end exactly like the one that never stopped.
+
+```console
+$ dejavu futures --seed 6 --at 240 -- ./bank
+dejavu: 1000 futures in 3.2 s (308 per second)
+balance: 20, expected 40
+58 of 1000 futures from step 240 of seed 6 fail
+  58: exited with code 1
+future 6 makes it fail: exited with code 1
+replayed with --seed 6 --at 240 --future 6, and it failed again step by step
+```
+
+From step 245, all 1,000 fail: the money is already lost. `dejavu run` takes the same three numbers to repeat one of those futures.
 
 It works with ordinary binaries, such as the test executables that `cargo test --no-run` leaves behind. The program and its libraries are copied into the machine; anything else it needs, like data files or other programs, is added with `--with PATH`. If the program looks for another one that is missing, dejavu names it.
 
@@ -34,7 +47,7 @@ It works with ordinary binaries, such as the test executables that `cargo test -
 2. **One thread at a time.** Inside the machine, a tracer follows the program with `ptrace` and lets a single thread run. The seed decides which one goes next. Locks are handled by the tracer itself, so the seed also decides who gets them.
 3. **Cuts in the middle of a computation.** Races often happen between two plain instructions. The tracer counts conditional branches with the processor's own counter, stops shortly before the chosen point and walks the rest one instruction at a time, so a thread always loses the CPU at exactly the same place. A small kernel patch does that walk without leaving the kernel.
 4. **Nothing from outside.** File dates, ports chosen by the system, process start times, the internal numbers of pipes and sockets and the timers of the local network would change on every run, so they come from the seed or are fixed.
-5. **Freezing halfway.** The whole machine can also be frozen at any step of a run, with the program, its files and its connections as they were. The tracer lives in a process of its own, so it wakes up in each clone and carries on.
+5. **Freezing halfway.** The whole machine can also be frozen at any step of a run, with the program, its files and its connections as they were. The tracer lives in a process of its own, so it wakes up in each clone and carries on. It can keep following the same seed, or take a new one for everything still to be decided: that is a future.
 6. **A clock that belongs to the seed.** Time moves with the work done and jumps ahead when every thread is asleep: a one-minute sleep costs nothing. Some seeds make a timeout expire early, but never by more than a loaded computer could.
 7. **Seeds with character.** Some switch threads at every chance and others let one run for a long time; half of them use priorities. Different bugs need different schedules.
 
@@ -48,7 +61,7 @@ On a Ryzen 7 7700X with Linux 7.0 and 16 machines at a time, December 2026:
 | `lost-wakeup` | A notification sent before anyone waits for it | 4 of 5,000 |
 | `philosophers` | Two locks taken in opposite order | 7 of 2,000 |
 
-These small programs run at 260 to 290 seeds per second. Larger ones are slower than outside: around 20 to 30 times in most of the test suites measured, and up to 180 in the worst.
+These small programs run at 260 to 290 seeds per second, and futures from a frozen step at a similar rate. Larger ones are slower than outside: around 20 to 30 times in most of the test suites measured, and up to 180 in the worst.
 
 In the tests of two real projects it has found four bugs so far: a file lock that stayed held because a process being launched at that moment inherited it, a command that removes every lock and missed one that was being renewed, a change that did not always reach the other side of a synchronization, and a test that depended on the date of `/tmp`. Knowing where to look, three of them were then seen without dejavu too. The log of the failing run shows each one step by step.
 
@@ -58,7 +71,8 @@ In the tests of two real projects it has found four bugs so far: a file lock tha
 - Some system calls are refused, and dejavu says which: `timerfd_create`, `setitimer`, `timer_create`, `io_uring` and a few more.
 - The network inside is only the loopback.
 - Ryzen processors sometimes count too many branches in code full of atomic instructions. dejavu detects when that could have happened and repeats the run until two agree.
-- Seeds are only good for the same version of dejavu, of the program and of its libraries.
+- The share of futures that fail is not the chance of failing on a normal computer: dejavu looks for extreme schedules on purpose.
+- Seeds and futures are only good for the same version of dejavu, of the program and of its libraries.
 
 ---
 
@@ -90,7 +104,7 @@ Useful options: `--with PATH` copies a file or directory, `-e NAME=value` sets a
 
 To go on hunting for a while, `--limit SECONDS` tries as many seeds as fit in that time and skips the ones that are too slow.
 
-`hunt` exits with 0 if no seed failed, 1 if it found one and 125 if dejavu itself could not do its work.
+`hunt` and `futures` exit with 0 if nothing failed, 1 if it found one and 125 if dejavu itself could not do its work.
 
 ### Patrols
 
