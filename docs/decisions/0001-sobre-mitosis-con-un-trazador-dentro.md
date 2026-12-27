@@ -47,6 +47,7 @@ El camino 3, **dentro de una máquina de mitosis**. El programa no se toca ni se
   a la ruta local que conteste en el acto, y así ningún dato llega cuando diga un temporizador de verdad.
 - **`/proc`**: `uptime`, `stat`, `meminfo`, `loadavg` y `boot_id` son ficheros fijos. A quien abre el `stat` de un proceso
   se le da una copia sin tiempos de CPU ni memoria medida, y con la hora virtual en que nació.
+- **`status`, `random/uuid`, `RDRAND` y el proceso 1**: ADR 0008.
 - **Lo que aún no se sabe repetir se niega y se dice** (`io_uring`, `futex_waitv` y otras), en vez de dejarlo
   pasar en silencio.
 
@@ -73,5 +74,4 @@ El camino 3, **dentro de una máquina de mitosis**. El programa no se toca ni se
 - Solo Linux x86_64. Los programas externos que use el probado hay que pedirlos con `--with`; `/bin/sh` va siempre, y si
   falta alguno se dice cuál. También va siempre `libgcc_s.so.1`: glibc la carga ella sola cuando un hilo acaba con
   `pthread_exit`, `ldd` no la nombra y sin ella mata al programa. Lo hace Python con los hilos que siguen vivos al salir.
-- **Sin cubrir**: `RDRAND`, `/proc/<pid>/status`, `/proc/sys/kernel/random/uuid`, los `stat` abiertos por ruta relativa y
-  el `exec` desde un hilo que no es el primero.
+- **Sin cubrir**: lo que se dice en el ADR 0008.
