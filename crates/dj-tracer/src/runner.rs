@@ -1,7 +1,7 @@
 //! Dejar correr un hilo y enterarse de por qué ha parado.
 
 use crate::instruction::{self, Kind, LONGEST};
-use crate::status;
+use crate::status::{self, Signals};
 use crate::watch::Walk;
 use dj_core::{GLANCE, Reason, Slice};
 use dj_sys::{Counter, Doorbell, IdleWatch, Resume, Ring, Status, Stop, SyscallStop};
@@ -14,8 +14,11 @@ const FAR: u64 = 2048;
 /// Cuántas veces lo que se pasaron las últimas paradas se deja para la siguiente. Quedarse corto no estropea nada:
 /// se nota y se repite la ejecución con más margen.
 const CAUTION: u64 = 4;
-/// Instrucciones que se miran para saber si un hilo da vueltas: esos bucles son cortos.
+/// Instrucciones que se miran la primera vez para saber si un hilo da vueltas: esos bucles suelen ser cortos.
 const LOOP: usize = 128;
+/// Cada mirada llega tantas veces más lejos que la anterior. Sin optimizar, la vuelta de una cola sin cerrojos no cabe
+/// en las primeras, y a quien ya lleva tanto rato no le cuesta nada en comparación.
+const FARTHER: usize = 4;
 /// Cada mirada tarda tantas veces más que la anterior: quien no esperaba al principio seguramente calcula.
 const RARER: u64 = 16;
 const PAGE: u64 = 4096;
@@ -139,7 +142,13 @@ impl<'a> Runner<'a> {
         signal: i32,
         mut walk: Option<&mut Walk>,
     ) -> io::Result<Event> {
-        let mut signal = signal;
+        if signal != 0
+            && slice.is_some()
+            && let Some(event) = self.hand_over(tid, signal)?
+        {
+            return Ok(event);
+        }
+        let mut signal = if slice.is_some() { 0 } else { signal };
         // Lo que se siga una a una se descuenta: el corte cae en el mismo sitio.
         let mut walked = 0;
         if let Some(walk) = &mut walk {
@@ -155,7 +164,7 @@ impl<'a> Runner<'a> {
         // Lo que haya contado de más la CPU solo importa si se acaba cortando.
         let mut doubtful = false;
         let mut left = slice.branches;
-        let mut next = GLANCE;
+        let (mut next, mut most) = (GLANCE, LOOP);
         while slice.patient && left > next {
             let ahead = next.saturating_sub(std::mem::take(&mut walked));
             let stop = self.advance(tid, counter, ahead, &mut signal, &mut doubtful)?;
@@ -164,13 +173,14 @@ impl<'a> Runner<'a> {
             }
             // Aunque no se le corte: mirando un poco más allá quizá se habría visto otra cosa.
             self.doubtful += u64::from(std::mem::take(&mut doubtful));
-            match self.look_for_a_wait(tid)? {
+            match self.look_for_a_wait(tid, most)? {
                 Glance::Spinning => return Ok(Event::Cut(Reason::Spinning)),
                 Glance::Working => {}
                 Glance::Stopped(event) => return Ok(event),
             }
             left -= next;
             next *= RARER;
+            most *= FARTHER;
         }
         left = left.saturating_sub(walked);
         let stop = self.advance(tid, counter, left, &mut signal, &mut doubtful)?;
@@ -189,6 +199,18 @@ impl<'a> Runner<'a> {
         }
         self.doubtful += u64::from(doubtful);
         Ok(Event::Cut(Reason::Spent))
+    }
+
+    /// Le entrega una señal y lo deja al principio de su manejador, si lo tiene. Va aparte de lo que corra después: al ir
+    /// paso a paso el kernel para ahí y contando no, y el corte caería en un sitio o en otro según cómo se llegara.
+    /// Además, con un trozo vacío la señal se perdería.
+    fn hand_over(&self, tid: i32, signal: i32) -> io::Result<Option<Event>> {
+        let kind = if Signals::of(tid)?.catches(signal) {
+            Kind::Other
+        } else {
+            next_instruction(tid)?
+        };
+        self.step(tid, kind, signal)
     }
 
     /// Una a una, hasta que acabe `most` saltos o `walk` se canse. Llega justo hasta el último salto, como `advance`.
@@ -282,9 +304,9 @@ impl<'a> Runner<'a> {
     }
 
     /// Un hilo que espera sin soltar la CPU lo dice con `pause`, o da dos vueltas seguidas idénticas.
-    fn look_for_a_wait(&self, tid: i32) -> io::Result<Glance> {
-        let mut seen = Vec::with_capacity(LOOP);
-        for _ in 0..LOOP {
+    fn look_for_a_wait(&self, tid: i32, most: usize) -> io::Result<Glance> {
+        let mut seen = Vec::with_capacity(most);
+        for _ in 0..most {
             let registers = dj_sys::registers(tid)?;
             let place = general(&registers);
             let kind = instruction_at(tid, registers.rip);
