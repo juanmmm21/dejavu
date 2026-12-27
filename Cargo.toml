@@ -18,8 +18,11 @@ dj-sys = { path = "crates/dj-sys" }
 mitosis = { git = "https://github.com/juanmmm21/mitosis", rev = "4983406e0cc67307228a125873c892bfbb6746d4" }
 mt-protocol = { git = "https://github.com/juanmmm21/mitosis", rev = "4983406e0cc67307228a125873c892bfbb6746d4" }
 mt-vm = { git = "https://github.com/juanmmm21/mitosis", rev = "4983406e0cc67307228a125873c892bfbb6746d4" }
+addr2line = "0.27"
 clap = { version = "4.6", features = ["derive", "env"] }
+framehop = { version = "0.17", default-features = false, features = ["std"] }
 libc = "0.2"
+object = { version = "0.40", default-features = false, features = ["read", "std"] }
 proptest = "1.12"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"

@@ -138,10 +138,20 @@ pub enum Origin<'a> {
     Moment {
         moment: &'a Moment,
         future: Option<u64>,
+        /// Mirar de cerca tantos turnos desde ahí.
+        watch: Option<u64>,
     },
 }
 
-impl Origin<'_> {
+impl<'a> Origin<'a> {
+    pub fn future(moment: &'a Moment, future: u64) -> Self {
+        Self::Moment {
+            moment,
+            future: Some(future),
+            watch: None,
+        }
+    }
+
     fn seed(self) -> u64 {
         match self {
             Self::Start { seed, .. } => seed,
@@ -282,11 +292,15 @@ impl Lab {
                 };
                 (&self.template, Request::Run(settings))
             }
-            Origin::Moment { moment, future } => {
+            Origin::Moment {
+                moment,
+                future,
+                watch,
+            } => {
                 let order = Order {
                     margin,
                     future,
-                    watch: None,
+                    watch,
                 };
                 (&moment.template, Request::GoOn(order))
             }

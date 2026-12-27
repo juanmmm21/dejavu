@@ -1,10 +1,13 @@
+mod explain;
 mod lab;
 mod pack;
 mod seeds;
+mod symbols;
 mod way_out;
 
 use clap::{Args, Parser, Subcommand};
-use dj_core::{Outcome, Report};
+use dj_core::{Outcome, Report, Trace};
+use explain::Teller;
 use lab::{Lab, LabError, Moment, Origin, Parts, Plan, Trial};
 use seeds::{Sweep, sweep};
 use std::io::{self, Write};
@@ -15,6 +18,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use symbols::Symbols;
 use way_out::{WayOut, last_way_out};
 
 /// Fallo de dejavu y no del programa que se prueba, como hace Docker.
@@ -41,6 +45,8 @@ enum Command {
     Futures(FuturesArgs),
     /// Find the last step of a failing seed from which some future still ends well
     LastChance(LastChanceArgs),
+    /// Tell how a failing seed fails: where every thread was at its last chance, and what doomed it
+    Explain(ExplainArgs),
     /// Run the program twice with each seed and compare every step
     Check(CheckArgs),
     /// Proceso de una máquina: lo lanza el supervisor de mitosis.
@@ -174,6 +180,18 @@ struct LastChanceArgs {
 }
 
 #[derive(Args)]
+struct ExplainArgs {
+    /// Do not look for the last chance: it is this step, as given by `dejavu last-chance`
+    #[arg(long, value_name = "STEP", requires = "future")]
+    at: Option<u64>,
+    /// The future of that step that ends well
+    #[arg(long, value_name = "NUMBER", requires = "at")]
+    future: Option<u64>,
+    #[command(flatten)]
+    search: LastChanceArgs,
+}
+
+#[derive(Args)]
 struct CheckArgs {
     /// If two runs differ, show this many of the steps they shared before
     #[arg(long, default_value_t = 0)]
@@ -217,6 +235,7 @@ fn main() -> ExitCode {
         Command::Hunt(arguments) => look(&arguments),
         Command::Futures(arguments) => futures(&arguments),
         Command::LastChance(arguments) => last_chance(&arguments),
+        Command::Explain(arguments) => explain(&arguments),
         Command::Check(arguments) => check(&arguments),
         Command::Machine => machine(),
     };
@@ -287,10 +306,7 @@ fn run(arguments: &RunArgs) -> Result<u8, Error> {
         Some((step, future)) => {
             let lab = arguments.machine.lab(1, 1)?;
             let moment = freeze(&lab, seed, log, step)?;
-            let origin = Origin::Moment {
-                moment: &moment,
-                future: Some(future),
-            };
+            let origin = Origin::future(&moment, future);
             (
                 lab.run(origin)?,
                 format!(", future {future} of step {step}"),
@@ -405,10 +421,7 @@ fn futures(arguments: &FuturesArgs) -> Result<u8, Error> {
     let start = Instant::now();
     let unfinished = AtomicU64::new(0);
     let Sweep { tried, found } = sweep(futures, jobs, true, None, |future| {
-        let origin = Origin::Moment {
-            moment: &moment,
-            future: Some(future),
-        };
+        let origin = Origin::future(&moment, future);
         match failure(&lab, origin) {
             Err(LabError::TooSlow(_)) => {
                 unfinished.fetch_add(1, Ordering::Relaxed);
@@ -438,10 +451,7 @@ fn futures(arguments: &FuturesArgs) -> Result<u8, Error> {
     // Se comprueba desde el principio, congelando otra vez, porque así es como se va a repetir.
     drop(moment);
     let moment = freeze(&lab, seed, false, step)?;
-    let again = lab.run(Origin::Moment {
-        moment: &moment,
-        future: Some(future),
-    })?;
+    let again = lab.run(Origin::future(&moment, future))?;
     io::stdout().write_all(&again.output)?;
     println!(
         "{} of {finished} futures from step {step} of seed {seed} fail",
@@ -472,40 +482,48 @@ struct Rescue {
     fingerprint: u64,
 }
 
-fn last_chance(arguments: &LastChanceArgs) -> Result<u8, Error> {
+/// La ejecución de una semilla que falla, y nada si no falla.
+fn failed_run(lab: &Lab, seed: u64) -> Result<Option<Report>, Error> {
+    let report = lab.run(Origin::Start { seed, log: false })?.report;
+    warn(&report);
+    if report.outcome.is_success() {
+        println!("seed {seed} does not make it fail");
+        return Ok(None);
+    }
+    println!(
+        "seed {seed} makes it fail: {} ({} steps)",
+        report.outcome, report.steps
+    );
+    Ok(Some(report))
+}
+
+/// Busca su última salida y la dice.
+fn find_last_chance(
+    lab: &Lab,
+    arguments: &LastChanceArgs,
+    failed: &Report,
+) -> Result<Option<WayOut<Rescue>>, Error> {
     let seed = arguments.seed;
     let futures = 0..arguments.futures;
     let jobs = useful_jobs(arguments.jobs, &futures);
-    let lab = arguments.machine.lab(jobs, 1)?;
-    let failed = lab.run(Origin::Start { seed, log: false })?.report;
-    warn(&failed);
-    if failed.outcome.is_success() {
-        println!("seed {seed} does not make it fail");
-        return Ok(0);
-    }
     let start = Instant::now();
     let mut probes = 0;
     let found = last_way_out(failed.steps, |step| {
         probes += 1;
-        rescue(&lab, seed, step, futures.clone(), jobs)
+        rescue(lab, seed, step, futures.clone(), jobs)
     })?;
     eprintln!(
         "dejavu: {probes} steps looked at in {:.1} s",
         start.elapsed().as_secs_f64()
     );
-    println!(
-        "seed {seed} makes it fail: {} ({} steps)",
-        failed.outcome, failed.steps
-    );
-    let Some(WayOut { step, proof }) = found else {
+    let Some(WayOut { step, proof }) = &found else {
         println!("no future ends well, not even from the start");
-        return Ok(FOUND);
+        return Ok(None);
     };
-    let Rescue {
-        future,
-        fingerprint,
-    } = proof;
-    println!("the last chance is step {step}: from there, future {future} ends well");
+    println!(
+        "the last chance is step {step}: from there, future {} ends well",
+        proof.future
+    );
     if step + 1 < failed.steps {
         println!(
             "from step {} on, none was found: {} futures tried from each step looked at",
@@ -513,11 +531,25 @@ fn last_chance(arguments: &LastChanceArgs) -> Result<u8, Error> {
             arguments.futures
         );
     }
+    Ok(found)
+}
+
+fn last_chance(arguments: &LastChanceArgs) -> Result<u8, Error> {
+    let seed = arguments.seed;
+    let jobs = useful_jobs(arguments.jobs, &(0..arguments.futures));
+    let lab = arguments.machine.lab(jobs, 1)?;
+    let Some(failed) = failed_run(&lab, seed)? else {
+        return Ok(0);
+    };
+    let Some(WayOut { step, proof }) = find_last_chance(&lab, arguments, &failed)? else {
+        return Ok(FOUND);
+    };
+    let Rescue {
+        future,
+        fingerprint,
+    } = proof;
     let moment = freeze(&lab, seed, false, step)?;
-    let again = lab.run(Origin::Moment {
-        moment: &moment,
-        future: Some(future),
-    })?;
+    let again = lab.run(Origin::future(&moment, future))?;
     if again.report.fingerprint == fingerprint {
         println!(
             "replayed with --seed {seed} --at {step} --future {future}, and it ended well again step by step"
@@ -529,6 +561,72 @@ fn last_chance(arguments: &LastChanceArgs) -> Result<u8, Error> {
         );
     }
     Ok(FOUND)
+}
+
+/// Turnos que se miran de cerca, y cuántas veces se cuenta que cambia el hilo que va.
+const WATCHED: u64 = 48;
+const TOLD: usize = 4;
+
+fn explain(arguments: &ExplainArgs) -> Result<u8, Error> {
+    let search = &arguments.search;
+    let seed = search.seed;
+    let jobs = useful_jobs(search.jobs, &(0..search.futures));
+    let lab = search.machine.lab(jobs, 1)?;
+    let Some(failed) = failed_run(&lab, seed)? else {
+        return Ok(0);
+    };
+    let chance = match arguments.at.zip(arguments.future) {
+        Some(chance) => Some(chance),
+        None => find_last_chance(&lab, search, &failed)?.map(|it| (it.step, it.proof.future)),
+    };
+    // Sin salida no hay con qué comparar, pero dónde se quedó también dice algo.
+    let step = chance.map_or(0, |(step, _)| step);
+    let moment = freeze(&lab, seed, false, step)?;
+    let watch = |future| -> Result<(Report, Trace), Error> {
+        let origin = Origin::Moment {
+            moment: &moment,
+            future,
+            watch: Some(WATCHED),
+        };
+        let mut report = lab.run(origin)?.report;
+        let trace = report.trace.take().unwrap_or_default();
+        Ok((report, trace))
+    };
+    let mut symbols = Symbols::default();
+    let (doomed, trace) = watch(None)?;
+    if doomed.fingerprint != failed.fingerprint {
+        println!(
+            "WARNING: replaying it did not give the same run ({})",
+            doomed.outcome
+        );
+    }
+    let mut teller = Teller::new(&mut symbols, &trace);
+    if let Some((_, future)) = chance {
+        println!("\nafter step {step}:");
+        print!("{}", teller.threads(&trace.before));
+        println!("\nthen seed {seed} does this, and its first step is the one that dooms it:");
+        print!("{}", teller.turns(true, TOLD));
+        let ending = teller.threads(&trace.ending);
+        let (saved, trace) = watch(Some(future))?;
+        let end = if saved.outcome.is_success() {
+            "ends well".to_owned()
+        } else {
+            format!("does not end well either ({})", saved.outcome)
+        };
+        println!("\nfuture {future} does this instead, and {end}:");
+        print!("{}", Teller::new(&mut symbols, &trace).turns(false, TOLD));
+        tell_ending(&doomed, &ending);
+    } else {
+        tell_ending(&doomed, &teller.threads(&trace.ending));
+    }
+    Ok(FOUND)
+}
+
+fn tell_ending(report: &Report, ending: &str) {
+    if !ending.is_empty() {
+        println!("\nin the end, {}:", report.outcome);
+        print!("{ending}");
+    }
 }
 
 /// El primer futuro de ese paso que acaba bien, si hay alguno. Va contando lo que ve, porque puede tardar.
@@ -543,10 +641,7 @@ fn rescue(
     let unfinished = AtomicU64::new(0);
     let Sweep { tried, found } = sweep(futures, jobs, false, None, |future| {
         // Aquí hay que estar seguro de los dos finales: uno salva el paso y el otro ayuda a darlo por perdido.
-        let result = lab.run(Origin::Moment {
-            moment: &moment,
-            future: Some(future),
-        });
+        let result = lab.run(Origin::future(&moment, future));
         match result {
             Err(LabError::TooSlow(_)) => {
                 unfinished.fetch_add(1, Ordering::Relaxed);
@@ -609,6 +704,7 @@ fn check(arguments: &CheckArgs) -> Result<u8, Error> {
         let again = moment.as_ref().map_or(start, |moment| Origin::Moment {
             moment,
             future: None,
+            watch: None,
         });
         let (one, other) = (lab.try_once(start)?, lab.try_once(again)?);
         if arguments.at.is_some() && moment.is_none() {
