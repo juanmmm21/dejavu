@@ -5,6 +5,7 @@ mod memory;
 mod process;
 mod route;
 mod signals;
+mod timers;
 mod trace;
 
 pub use counter::Counter;
@@ -16,6 +17,10 @@ pub use process::{
 };
 pub use route::acknowledge_at_once;
 pub use signals::{Doorbell, IdleWatch, Ring};
+pub use timers::{
+    Pending, TimerSignal, borrow_file, clear_ticks, is_same_file, pending_signals,
+    send_timer_signal, set_ticks,
+};
 pub use trace::{
     Registers, Resume, Status, Stop, SyscallStop, event_message, fault_address, interrupt,
     registers, resume, seize, set_registers, signal_mask, syscall_stop, wait,
