@@ -172,18 +172,34 @@ fn a_frozen_run_goes_on_as_if_it_had_not_stopped() {
     assert_goes_on(&sample("grind"), &[70]);
 }
 
+/// Un programa de C de esta carpeta.
+fn compiled(name: &str) -> PathBuf {
+    let source = format!("{}/tests/{name}.c", env!("CARGO_MANIFEST_DIR"));
+    let program = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let built = Command::new("cc")
+        .arg("-o")
+        .args([program.as_path(), Path::new(&source)])
+        .status();
+    assert!(built.unwrap().success());
+    program
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_new_process_that_spins_from_the_start_gives_the_cpu_back() {
+    let program = compiled("newborn");
+    let options = ["--seeds", "60", "--timeout", "20"];
+    let output = dejavu_with("check", &options, &[program.as_os_str()]);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}{errors}", text(&output));
+}
+
 /// Cada clon se pone en hora al nacer, y esa hora no puede acabar en las fechas de los ficheros. Con una llamada al
 /// sistema de por medio no se notaría, así que escribe sin hacer ninguna.
 #[test]
 #[ignore = "needs /dev/kvm"]
 fn files_written_through_memory_keep_the_clock_of_the_program() {
-    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mapped.c");
-    let program = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mapped");
-    let built = Command::new("cc")
-        .arg("-o")
-        .args([program.as_path(), Path::new(source)])
-        .status();
-    assert!(built.unwrap().success());
+    let program = compiled("mapped");
     assert_goes_on(&[program.as_os_str()], &[100, 120, 140]);
 }
 
@@ -339,7 +355,7 @@ fn a_deadlock_is_explained_with_who_waits_where() {
 #[ignore = "needs /dev/kvm"]
 fn looking_closely_changes_nothing() {
     let seed = hunt("early-timeout", "300", "exited with code 1");
-    for step in ["0", "60", "150"] {
+    for step in ["0", "60", "80", "90", "150"] {
         let options = ["--seed", &seed, "--at", step, "--future", "0"];
         let output = dejavu("explain", &options, "early-timeout");
         let said = text(&output);
