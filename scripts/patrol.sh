@@ -128,6 +128,13 @@ for suite in "${suites[@]}"; do
     fi
 done
 
+# Con un reloj anterior al propio código fallan pruebas que nunca fallarían. La fecha del último commit no cambia de
+# una noche a otra, así que las semillas se siguen repitiendo.
+date=()
+if day=$(TZ=UTC git log -1 --date=format-local:%F --format=%cd 2>/dev/null) && [[ $day > 2026-01-01 ]]; then
+    date=(--date "$day")
+fi
+
 commit=$(git rev-parse --short HEAD 2>/dev/null || echo "no commit")
 end=$((SECONDS + minutes * 60))
 late=0
@@ -163,7 +170,7 @@ for ((turn = 0; turn < ${#queue[@]}; turn++)); do
     if [[ -n $test ]]; then
         only=(--exact "$test")
     fi
-    options=(--memory 512 --timeout "$patience" "${with[@]}")
+    options=(--memory 512 --timeout "$patience" "${date[@]}" "${with[@]}")
     if [[ $crate == *.test.* ]]; then
         while read -r program; do
             [[ -z $program ]] || options+=(--with "$program")
