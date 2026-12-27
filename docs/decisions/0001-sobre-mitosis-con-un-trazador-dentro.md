@@ -56,6 +56,10 @@ El camino 3, **dentro de una máquina de mitosis**. El programa no se toca ni se
 - Algunas semillas hacen vencer una espera con otros hilos aún por correr, como en un ordenador cargado. **Nunca
   adelantan más de 100 ms**: sin tope, un aviso a los 60 s del propio lanzador de pruebas de Rust adelantaba el
   reloj un minuto y hacía fallar una prueba que estaba bien.
+- **Lo que se adelanta en total también tiene un presupuesto**: un segundo de entrada y 20 µs más por llamada al sistema.
+  Cada vez que se gasta entero, los adelantos son la mitad de frecuentes. Los hilos de Python que esperan su cerrojo lo piden
+  cada 5 ms, y sin este límite el reloj se iba muy por delante del trabajo: con una prueba de nanosql y otra de Raft,
+  una de cada cinco semillas fallaba por tiempo sin que hubiera ningún error.
 - Antes de dar una semilla se repite. Si no sale lo mismo paso a paso, se avisa.
 
 ## Consecuencias

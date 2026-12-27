@@ -89,7 +89,7 @@ It works with ordinary binaries, such as the test executables that `cargo test -
 3. **Cuts in the middle of a computation.** Races often happen between two plain instructions. The tracer counts conditional branches with the processor's own counter, stops shortly before the chosen point and walks the rest one instruction at a time, so a thread always loses the CPU at exactly the same place. A small kernel patch does that walk without leaving the kernel.
 4. **Nothing from outside.** File dates, ports chosen by the system, process start times, the internal numbers of pipes and sockets and the timers of the local network would change on every run, so they come from the seed or are fixed.
 5. **Freezing halfway.** The whole machine can also be frozen at any step of a run, with the program, its files and its connections as they were. The tracer lives in a process of its own, so it wakes up in each clone and carries on. It can keep following the same seed, or take a new one for everything still to be decided: that is a future.
-6. **A clock that belongs to the seed.** Time moves with the work done and jumps ahead when every thread is asleep: a one-minute sleep costs nothing. Some seeds make a timeout expire early, but never by more than a loaded computer could.
+6. **A clock that belongs to the seed.** Time moves with the work done and jumps ahead when every thread is asleep: a one-minute sleep costs nothing. Some seeds make a timeout expire early, but never by more than a loaded computer could, and the total is limited too: the more time a run has skipped for the work it has done, the rarer it gets.
 7. **From addresses to lines.** To explain a run, the tracer copies the registers and part of the stack of each thread, and follows the first turns one instruction at a time without moving where they are cut. Outside, the unwind tables and debug information of the program turn that into lines. The program needs no changes, only the debug information of a normal development build.
 8. **Seeds with character.** Some switch threads at every chance and others let one run for a long time; half of them use priorities. Different bugs need different schedules.
 
@@ -101,7 +101,7 @@ On a Ryzen 7 7700X with Linux 7.0 and 16 machines at a time, December 2026:
 | :--- | :--- | ---: |
 | `bank` | Read and write without a lock | 21 of 5,000 |
 | `lost-wakeup` | A notification sent before anyone waits for it | 4 of 5,000 |
-| `philosophers` | Two locks taken in opposite order | 8 of 2,000 |
+| `philosophers` | Two locks taken in opposite order | 7 of 2,000 |
 
 These small programs run at 250 to 290 seeds per second, and futures from a frozen step at a similar rate. Larger ones are slower than outside: around 20 to 30 times in most of the test suites measured, and up to 180 in the worst.
 
