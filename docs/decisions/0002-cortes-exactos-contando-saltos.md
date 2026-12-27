@@ -31,7 +31,8 @@ pide tocar registros de la CPU como root, así que:
   Solo se corta a quien espera a otro dando vueltas.
 
 A quien espera se le reconoce mirándolo a los 65.536 saltos, y después cada vez 16 veces más tarde: o ejecuta `pause`, o
-da **dos vueltas seguidas idénticas**, con todos los registros iguales en cada instrucción. Quien espere de otra manera
+da **dos vueltas seguidas idénticas**, con todos los registros iguales en cada instrucción. Cada mirada llega más lejos que la
+anterior (ADR 0007). Quien espere de otra manera
 corre 2³² saltos antes de perder la CPU.
 
 - Una sola vuelta igual no basta. Sin optimizar, los contadores van en memoria y los registros coinciden aunque el

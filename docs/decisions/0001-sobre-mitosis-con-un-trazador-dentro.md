@@ -36,6 +36,7 @@ El camino 3, **dentro de una máquina de mitosis**. El programa no se toca ni se
   día del último commit. Avanza con lo que se ejecuta y salta hasta la
   próxima espera cuando nadie puede correr: dormir un minuto no cuesta nada. El kernel arranca sin vDSO, y leer el
   contador de ciclos de la CPU se intercepta.
+- **Temporizadores**: vencen con el reloj virtual (ADR 0007).
 - **Azar**: `getrandom`, `/dev/urandom` y los bytes que el kernel da a cada programa al nacer.
 - **Direcciones de memoria**: sin aleatorizar.
 - **Fechas de los ficheros**: las pone el kernel con su reloj, que el programa nunca ve. Antes de cada llamada se mueve
@@ -46,7 +47,7 @@ El camino 3, **dentro de una máquina de mitosis**. El programa no se toca ni se
   a la ruta local que conteste en el acto, y así ningún dato llega cuando diga un temporizador de verdad.
 - **`/proc`**: `uptime`, `stat`, `meminfo`, `loadavg` y `boot_id` son ficheros fijos. A quien abre el `stat` de un proceso
   se le da una copia sin tiempos de CPU ni memoria medida, y con la hora virtual en que nació.
-- **Lo que aún no se sabe repetir se niega y se dice** (`timerfd`, `setitimer`, `io_uring` y otras), en vez de dejarlo
+- **Lo que aún no se sabe repetir se niega y se dice** (`io_uring`, `futex_waitv` y otras), en vez de dejarlo
   pasar en silencio.
 
 ## Buscar

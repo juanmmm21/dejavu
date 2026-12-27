@@ -89,7 +89,7 @@ It works with ordinary binaries, such as the test executables that `cargo test -
 3. **Cuts in the middle of a computation.** Races often happen between two plain instructions. The tracer counts conditional branches with the processor's own counter, stops shortly before the chosen point and walks the rest one instruction at a time, so a thread always loses the CPU at exactly the same place. A small kernel patch does that walk without leaving the kernel.
 4. **Nothing from outside.** File dates, ports chosen by the system, process start times, the internal numbers of pipes and sockets and the timers of the local network would change on every run, so they come from the seed or are fixed.
 5. **Freezing halfway.** The whole machine can also be frozen at any step of a run, with the program, its files and its connections as they were. The tracer lives in a process of its own, so it wakes up in each clone and carries on. It can keep following the same seed, or take a new one for everything still to be decided: that is a future.
-6. **A clock that belongs to the seed.** Time moves with the work done and jumps ahead when every thread is asleep: a one-minute sleep costs nothing. Some seeds make a timeout expire early, but never by more than a loaded computer could, and the total is limited too: the more time a run has skipped for the work it has done, the rarer it gets.
+6. **A clock that belongs to the seed.** Time moves with the work done and jumps ahead when every thread is asleep: a one-minute sleep costs nothing. Timers (`timerfd`, `setitimer`, `alarm`, `timer_create`) follow the same clock, and their signals arrive between two turns, even in the middle of a computation. Some seeds make a timeout expire early, but never by more than a loaded computer could, and the total is limited too: the more time a run has skipped for the work it has done, the rarer it gets.
 7. **From addresses to lines.** To explain a run, the tracer copies the registers and part of the stack of each thread, and follows the first turns one instruction at a time without moving where they are cut. Outside, the unwind tables and debug information of the program turn that into lines. The program needs no changes, only the debug information of a normal development build.
 8. **Seeds with character.** Some switch threads at every chance and others let one run for a long time; half of them use priorities. Different bugs need different schedules.
 
@@ -112,7 +112,7 @@ In the tests of two real projects it has found four bugs so far: a file lock tha
 ## Limits
 
 - It finds bugs of **order, time and randomness**. Threads never run truly at the same time, so a bug that only exists because two processors see memory in a different order will not appear.
-- Some system calls are refused, and dejavu says which: `timerfd_create`, `setitimer`, `timer_create`, `io_uring` and a few more.
+- Some system calls are refused, and dejavu says which: `io_uring`, timers that count processor time and a few more.
 - The network inside is only the loopback.
 - Ryzen processors sometimes count too many branches in code full of atomic instructions. dejavu detects when that could have happened and repeats the run until two agree.
 - The share of futures that fail is not the chance of failing on a normal computer: dejavu looks for extreme schedules on purpose.
