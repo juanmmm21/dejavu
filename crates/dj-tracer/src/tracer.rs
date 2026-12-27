@@ -101,8 +101,6 @@ struct Thread {
     counter: Option<Counter>,
     /// Donde el kernel escribe un cero cuando el hilo acaba, y avisa a quien lo mire.
     clear_on_exit: u64,
-    /// Aún tiene que salir de la llamada que lo creó, o que cambió de programa.
-    newborn: bool,
     /// El último turno que tuvo.
     ran: u64,
 }
@@ -153,6 +151,8 @@ pub struct Tracer<'a> {
     watch: Option<Watch>,
     /// El último hilo que recibió una señal, y cuál, si se está mirando.
     struck: Option<(i32, Sight)>,
+    /// El primer hilo aún tiene que salir del `exec` en el que se le paró.
+    in_exec: bool,
     /// El último turno acabó soltando la CPU.
     yielding: bool,
     /// Ya se le ha dado tiempo al kernel y nadie ha avanzado desde entonces.
@@ -192,6 +192,7 @@ impl<'a> Tracer<'a> {
             log: Vec::new(),
             watch: None,
             struck: None,
+            in_exec: true,
             yielding: false,
             last_chance: false,
             never_started: None,
@@ -426,7 +427,6 @@ impl<'a> Tracer<'a> {
             position: Position::Program { signal: 0 },
             counter: None,
             clear_on_exit: 0,
-            newborn: true,
             ran: 0,
         };
         self.threads.insert(id, thread);
@@ -481,11 +481,12 @@ impl<'a> Tracer<'a> {
         let slice = self.world.slice();
         let thread = self.threads.get_mut(&id).ok_or(Error::Unknown(id))?;
         let tid = thread.tid;
-        if std::mem::take(&mut thread.newborn) {
-            // Es un turno entero, sin contar nada: yendo instrucción a instrucción esa salida no se ve, y según lo que
-            // se retrasara el contador habría un turno más o uno menos.
+        if std::mem::take(&mut self.in_exec) {
+            // Para ahí mismo, sin llegar a su código. Es siempre un turno entero: yendo instrucción a instrucción esa
+            // salida no se ve, y habría un turno más o uno menos según cómo se le fuera a cortar. Los hilos que nacen
+            // después no pasan por aquí: ya han salido de su llamada, y correrían sin límite.
             let event = self.runner.go_awake(tid, Resume::ToSyscall, signal);
-            return self.after_running(id, slice, event.doing("starting a thread")?);
+            return self.after_running(id, slice, event.doing("starting the program")?);
         }
         let mut walk = None;
         if let Some(watch) = &mut self.watch
@@ -530,7 +531,7 @@ impl<'a> Tracer<'a> {
                     let registers = dj_sys::registers(tid).doing("reading registers")?;
                     Position::Asking(Call { registers })
                 } else {
-                    // Un hilo nuevo empieza saliendo de la llamada que lo creó.
+                    // El programa empieza saliendo del `exec`.
                     Position::Program { signal: 0 }
                 }
             }
