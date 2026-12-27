@@ -429,3 +429,46 @@ fn a_wait_with_a_long_lap_is_noticed() {
     let errors = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{}{errors}", text(&output));
 }
+
+/// Seis cambios seguidos desde hilos distintos, primero en un hijo y después en el propio programa.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn any_thread_can_replace_the_program() {
+    let program = compiled("exec_thread");
+    assert!(Command::new(&program).status().unwrap().success());
+    let options = ["--seeds", "60", "--timeout", "20"];
+    let output = dejavu_with("check", &options, &[program.as_os_str()]);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}{errors}", text(&output));
+    let run = dejavu_with("run", &["--seed", "1"], &[program.as_os_str()]);
+    assert!(run.status.success(), "{}", text(&run));
+    assert_goes_on(&[program.as_os_str()], &[300, 900]);
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn nothing_measured_or_random_reaches_the_program() {
+    let program = compiled("sealed");
+    // Cada una en su propia máquina recién arrancada.
+    let run = |seed| dejavu_with("run", &["--seed", seed], &[program.as_os_str()]);
+    let [one, again, other] = ["1", "1", "2"].map(run);
+    let said = text(&one);
+    assert!(one.status.success(), "{said}");
+    assert_eq!(said, text(&again));
+    assert_eq!(one.stderr, again.stderr);
+    assert!(said.contains("random instructions seen: 0"), "{said}");
+    assert!(!said.contains("rdrand"), "{said}");
+    assert!(said.contains("Cpus_allowed_list:\t0-3"), "{said}");
+    let uuids = |said: &str| {
+        let sections = said.split("random/uuid\n").skip(1);
+        let found: Vec<_> = sections.map(|it| it[..36].to_owned()).collect();
+        assert_eq!(found.len(), 2, "{said}");
+        found
+    };
+    let (mine, others) = (uuids(&said), uuids(&text(&other)));
+    assert_ne!(mine[0], mine[1]);
+    assert_ne!(mine[0], others[0]);
+    let output = dejavu_with("check", &["--seeds", "60"], &[program.as_os_str()]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_goes_on(&[program.as_os_str()], &[60, 150]);
+}
