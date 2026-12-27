@@ -45,6 +45,8 @@ pub enum Plan {
     PassQuietly,
     /// Pasa sin dejarla esperar; de la espera se encarga el reloj del programa.
     Poll(Limit),
+    /// Cambia de programa, y se lleva por delante a los demás hilos del proceso.
+    Exec,
     /// Pasa y puede haber mandado una señal.
     Signal,
     Exit,
@@ -107,6 +109,7 @@ pub fn plan(call: &Call) -> Plan {
         | libc::SYS_rt_sigqueueinfo
         | libc::SYS_rt_tgsigqueueinfo
         | libc::SYS_pidfd_send_signal => Plan::Signal,
+        libc::SYS_execve | libc::SYS_execveat => Plan::Exec,
         libc::SYS_exit | libc::SYS_exit_group => Plan::Exit,
         libc::SYS_futex => Plan::Futex,
         libc::SYS_clock_gettime => Plan::ClockGettime,
@@ -226,6 +229,7 @@ pub fn name(number: i64) -> String {
         libc::SYS_clone => "clone",
         libc::SYS_clone3 => "clone3",
         libc::SYS_execve => "execve",
+        libc::SYS_execveat => "execveat",
         libc::SYS_exit => "exit",
         libc::SYS_exit_group => "exit_group",
         libc::SYS_wait4 => "wait4",

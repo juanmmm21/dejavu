@@ -47,8 +47,6 @@ pub enum Error {
         action: &'static str,
         source: io::Error,
     },
-    #[error("a program that replaces itself from a secondary thread is not supported yet")]
-    ExecFromThread,
     #[error("thread {0} stopped where it should not: {1:?}")]
     Unexpected(ThreadId, Event),
     #[error("thread {0} is unknown")]
@@ -671,10 +669,6 @@ impl<'a> Tracer<'a> {
                     let thread = self.threads.get_mut(&id).ok_or(Error::Unknown(id))?;
                     thread.clear_on_exit = call.argument(0);
                 }
-                if call.number() == libc::SYS_execve {
-                    let tid = self.thread(id)?.tid;
-                    self.launching = self.program_name(tid, call.argument(0));
-                }
                 let closes = self.closes_a_timer(self.thread(id)?.tid, &call);
                 let turn = self.pass(id, &call, None)?;
                 if closes {
@@ -684,6 +678,11 @@ impl<'a> Tracer<'a> {
                 Ok(turn)
             }
             Plan::Open(argument) => self.open(id, &call, argument),
+            Plan::Exec => {
+                let turn = self.execute(id, &call)?;
+                self.world.changed();
+                Ok(turn)
+            }
             Plan::PassQuietly => {
                 let tid = self.thread(id)?.tid;
                 let event = self.runner.go_awake(tid, Resume::ToSyscall, 0);
@@ -962,6 +961,52 @@ impl<'a> Tracer<'a> {
         Ok(Some((self.key(id, address, private)?, until)))
     }
 
+    /// Pone el reloj del kernel en un hueco nuevo, para saber después de cuándo es lo que se escriba.
+    fn date_files(&mut self) -> Result<()> {
+        let now = self.world.clock().realtime();
+        if let Some(date) = self.file_times.open(now) {
+            dj_sys::set_kernel_clock(date).doing("dating files")?;
+        }
+        Ok(())
+    }
+
+    /// Cambia de programa. Si no lo consigue, todo sigue como estaba.
+    fn execute(&mut self, id: ThreadId, call: &Call) -> Result<Turn> {
+        let Thread { tid, process, .. } = *self.thread(id)?;
+        if call.number() == libc::SYS_execve {
+            self.launching = self.program_name(tid, call.argument(0));
+        }
+        let siblings = self.threads.values().filter(|it| it.process == process);
+        let others: Vec<_> = siblings.map(|it| it.tid).filter(|it| *it != tid).collect();
+        if others.is_empty() && tid == process {
+            return self.pass(id, call, None);
+        }
+        self.date_files()?;
+        let (number, event) = self
+            .runner
+            .replace(tid, process, &others)
+            .doing("running another program")?;
+        if number != tid || event == Event::Stopped(Stop::Exec) {
+            self.take_over(id)?;
+        }
+        self.finish(id, call, event)
+    }
+
+    /// De su proceso solo queda este hilo, que pasa a ser el primero.
+    fn take_over(&mut self, id: ThreadId) -> Result<()> {
+        let thread = self.threads.get_mut(&id).ok_or(Error::Unknown(id))?;
+        let pid = thread.process;
+        thread.tid = pid;
+        let process = self.processes.get_mut(&pid).ok_or(Error::Unknown(id))?;
+        process.headless = false;
+        let mut others = process.threads.clone();
+        others.remove(&id);
+        for other in others {
+            self.forget(other);
+        }
+        Ok(())
+    }
+
     /// La deja llegar al kernel. Si se queda esperando, la saca y la repetirá más tarde: así ningún hilo queda
     /// dentro del kernel, donde el orden de los que despiertan no lo decide la semilla.
     fn pass(
@@ -971,10 +1016,7 @@ impl<'a> Tracer<'a> {
         expiry: Option<(Duration, bool)>,
     ) -> Result<Turn> {
         let Thread { tid, process, .. } = *self.thread(id)?;
-        let now = self.world.clock().realtime();
-        if let Some(date) = self.file_times.open(now) {
-            dj_sys::set_kernel_clock(date).doing("dating files")?;
-        }
+        self.date_files()?;
         if calls::may_take_a_port(call) {
             self.ports.offer().doing("choosing a port")?;
         }
@@ -1121,6 +1163,7 @@ impl<'a> Tracer<'a> {
         match calls::plan(call) {
             Plan::Poll(limit) => return self.poll(id, call, limit, until, last),
             Plan::Futex => return self.futex(id, call),
+            Plan::Exec => return self.execute(id, call),
             _ => {}
         }
         debug_assert!(expired != 0);
@@ -1423,9 +1466,6 @@ impl<'a> Tracer<'a> {
             .processes
             .get_mut(&thread.process)
             .ok_or(Error::Unknown(id))?;
-        if process.threads.len() > 1 {
-            return Err(Error::ExecFromThread);
-        }
         process.memory = memory;
         if let Some(lender) = process.lender.take() {
             self.world.repay(lender);

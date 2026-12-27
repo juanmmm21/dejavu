@@ -5,6 +5,7 @@ use crate::status::{self, Signals};
 use crate::watch::Walk;
 use dj_core::{GLANCE, Reason, Slice};
 use dj_sys::{Counter, Doorbell, IdleWatch, Resume, Ring, Status, Stop, SyscallStop};
+use std::collections::BTreeSet;
 use std::io;
 
 /// La CPU avisa tarde, y cuánto depende del código: medido en un Ryzen 7700X, 6 saltos en un bucle con
@@ -129,6 +130,41 @@ impl<'a> Runner<'a> {
                     _ => self.idle.arm(),
                 },
                 Ring::Child | Ring::Counter => {}
+            }
+        }
+    }
+
+    /// Ejecuta otro programa desde el hilo `tid` de un proceso con más hilos, o que se ha quedado sin el primero. El
+    /// kernel mata a los demás y no sigue hasta que se les recoge; después `tid` se queda con el número del primero,
+    /// `pid`. Dice también con cuál de los dos ha parado.
+    pub fn replace(&self, tid: i32, pid: i32, others: &[i32]) -> io::Result<(i32, Event)> {
+        dj_sys::resume(tid, Resume::ToSyscall, 0)?;
+        self.idle.arm();
+        let mut first_is_leaving = !others.contains(&pid);
+        loop {
+            for number in BTreeSet::from([tid, pid]) {
+                match news(number)? {
+                    Some(Status::Stopped(Stop::Requested)) => {
+                        dj_sys::resume(number, Resume::ToSyscall, 0)?;
+                    }
+                    // Este todavía es el primero, no el que ocupará su sitio.
+                    Some(Status::Stopped(Stop::Exit)) if number != tid && !first_is_leaving => {
+                        first_is_leaving = true;
+                        dj_sys::resume(number, Resume::Free, 0)?;
+                    }
+                    Some(Status::Stopped(stop)) => return Ok((number, Event::Stopped(stop))),
+                    Some(status) => return Ok((number, Event::Gone(status))),
+                    None => {}
+                }
+            }
+            for other in others.iter().filter(|other| **other != pid) {
+                if let Some(Status::Stopped(_)) = news(*other)? {
+                    // Puede morirse entre que para y que se le deja seguir.
+                    let _ = dj_sys::resume(*other, Resume::Free, 0);
+                }
+            }
+            if matches!(self.doorbell.wait()?, Ring::Idle | Ring::Silence) {
+                self.idle.arm();
             }
         }
     }
@@ -371,6 +407,14 @@ impl<'a> Runner<'a> {
             }
         }
         self.go_awake(tid, Resume::ToSyscall, 0)
+    }
+}
+
+/// Lo que le haya pasado a un hilo que quizá ya no exista.
+fn news(tid: i32) -> io::Result<Option<Status>> {
+    match dj_sys::wait(tid, false) {
+        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Ok(None),
+        other => other,
     }
 }
 
