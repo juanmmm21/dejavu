@@ -43,6 +43,9 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
+    if std::env::args().next().as_deref() == Some(stage::INIT) {
+        return Ok(stage::be_init()?);
+    }
     let argument = std::env::args().nth(1).ok_or("nothing was asked")?;
     let answer = match serde_json::from_str(&argument)? {
         Request::SetClock => return Ok(dj_sys::set_kernel_clock(FileTimes::BEFORE)?),

@@ -14,6 +14,8 @@ const HOSTNAME: &str = "dejavu";
 /// Lo que da `/dev/urandom`. Es un fichero, así que se acaba.
 const RANDOM_SIZE: usize = 256 << 10;
 const NOT_FOUND: i32 = 127;
+/// El nombre con el que se ejecuta el primer proceso.
+pub const INIT: &str = "init";
 
 /// El programa, parado justo antes de empezar.
 pub struct Stage {
@@ -110,16 +112,20 @@ fn furnish(root: &Path, world: &mut World) -> io::Result<()> {
 /// huérfanos. Ese papel lo hace este, y no el programa.
 fn start_init(root: &Path, settings: &Settings) -> io::Result<()> {
     let (mut ready, done) = io::pipe()?;
+    let own = std::env::current_exe()?;
     dj_sys::fork(|| {
-        if mount_proc(&root.join("proc"), settings).is_err() {
-            return 1;
-        }
-        let _ = (&done).write_all(b"1");
-        loop {
-            if dj_sys::wait(-1, true).is_err() {
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        }
+        let prepared = || -> io::Result<Command> {
+            mount_proc(&root.join("proc"), settings)?;
+            dj_sys::prepare_to_be_traced()?;
+            let mut command = Command::new(&own);
+            command.arg0(INIT).env_clear().current_dir("/");
+            command.stdin(Stdio::null()).stderr(Stdio::null());
+            command.stdout(done.try_clone()?);
+            Ok(command)
+        };
+        // Solo sigue aquí si no se pudo, y quien espera se entera porque nadie le escribe.
+        let _ = prepared().map(|mut command| command.exec());
+        1
     })?;
     drop(done);
     ready
@@ -127,12 +133,29 @@ fn start_init(root: &Path, settings: &Settings) -> io::Result<()> {
         .map_err(|_| io::Error::other("mounting /proc for the program failed"))
 }
 
+/// Lo que hace el primer proceso. El programa lo ve en `/proc/1`, y siendo una copia del trazador enseñaría su memoria y
+/// la orden que recibió, que no son siempre iguales. Por eso se ejecuta de nuevo, sin nada de eso.
+pub fn be_init() -> io::Result<()> {
+    fs::write("/proc/self/comm", INIT)?;
+    let mut out = io::stdout();
+    out.write_all(b"1")?;
+    out.flush()?;
+    loop {
+        if dj_sys::wait(-1, true).is_err() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
 fn mount_proc(proc: &Path, settings: &Settings) -> io::Result<()> {
     dj_sys::mount(Path::new("proc"), proc, Some(c"proc"))?;
     let source = Path::new("/run/dejavu-proc");
     fs::create_dir_all(source)?;
-    let files = proc_files::fixed(settings.cpus, settings.date);
-    for (index, (name, text)) in files.into_iter().enumerate() {
+    let processor = proc_files::without_random_instructions(&fs::read_to_string("/proc/cpuinfo")?);
+    let files = proc_files::fixed(settings.cpus, settings.date)
+        .into_iter()
+        .chain([("cpuinfo", processor)]);
+    for (index, (name, text)) in files.enumerate() {
         let file = source.join(index.to_string());
         fs::write(&file, text)?;
         dj_sys::mount(&file, &proc.join(name), None)?;
