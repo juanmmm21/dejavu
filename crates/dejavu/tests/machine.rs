@@ -389,3 +389,43 @@ fn looking_closely_changes_nothing() {
         assert!(!said.contains("WARNING"), "step {step}: {said}");
     }
 }
+
+/// El mismo programa pasa también fuera de dejavu: lo que comprueba es lo que hace Linux.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn every_kind_of_timer_works_and_repeats() {
+    let program = compiled("timers");
+    assert!(Command::new(&program).status().unwrap().success());
+    for seed in 0..12 {
+        let seed = seed.to_string();
+        let output = dejavu_with("run", &["--seed", &seed], &[program.as_os_str()]);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}{errors}", text(&output));
+        assert!(!errors.contains("refused"), "{errors}");
+    }
+    let output = dejavu_with("check", &["--seeds", "40"], &[program.as_os_str()]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert_goes_on(&[program.as_os_str()], &[60, 350, 520, 800]);
+}
+
+/// La alarma suena entre mirar si ha sonado y ponerse a esperarla.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn finds_an_alarm_that_rings_too_early() {
+    let program = compiled("early_alarm");
+    let output = dejavu_with("hunt", &["--seeds", "5000"], &[program.as_os_str()]);
+    let said = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{said}");
+    assert!(said.contains("makes it fail: deadlock"), "{said}");
+    assert!(said.contains("it failed again step by step"), "{said}");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_wait_with_a_long_lap_is_noticed() {
+    let program = compiled("far_spin");
+    let options = ["--seeds", "60", "--timeout", "20"];
+    let output = dejavu_with("check", &options, &[program.as_os_str()]);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}{errors}", text(&output));
+}
