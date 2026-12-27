@@ -9,14 +9,16 @@ pub type ThreadId = u32;
 const SCHEDULE: u64 = 1;
 const TIME: u64 = 2;
 const ENTROPY: u64 = 3;
+/// Se suma a las de arriba, para que el futuro 6 no repita los números con los que empezó la semilla 6.
+const FUTURE: u64 = 16;
 /// Las prioridades de los hilos nuevos van de aquí para arriba; las de los degradados, de aquí para abajo.
 const FIRST_RANK: u64 = 1 << 32;
 
-/// Lo que identifica a un futex.
 /// Lo más que se adelanta el reloj con hilos listos para correr. En un ordenador cargado un hilo puede quedarse sin
 /// CPU un rato así; un minuto no, y los fallos que salieran de ahí no serían de verdad.
 const LONGEST_STALL: Duration = Duration::from_millis(100);
 
+/// Lo que identifica a un futex.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FutexKey {
     /// Memoria de un solo proceso.
@@ -129,15 +131,36 @@ impl World {
         }
     }
 
+    /// Desde aquí decide otra semilla, y lo que ya ha pasado se queda como está. Cambia todo lo que queda por decidir,
+    /// también el carácter y los números aleatorios: es lo que habría podido pasar desde este momento.
+    pub fn branch(&mut self, future: u64) {
+        self.schedule = Rng::new(future, FUTURE + SCHEDULE);
+        self.time = Rng::new(future, FUTURE + TIME);
+        self.entropy = Rng::new(future, FUTURE + ENTROPY);
+        self.profile = Profile::draw(&mut self.schedule);
+        // Con los cortes ya gastados, los futuros de un paso avanzado apenas se distinguirían.
+        self.spent = Spent::default();
+        self.lowest = FIRST_RANK;
+        self.ranks.clear();
+        for id in self.threads.keys().copied().collect::<Vec<_>>() {
+            self.rank(id);
+        }
+    }
+
     pub fn spawn(&mut self) -> ThreadId {
         let id = self.born;
         self.born += 1;
         self.threads.insert(id, State::Runnable(Wake::None));
+        self.rank(id);
+        id
+    }
+
+    /// Le da una prioridad, si se usan.
+    fn rank(&mut self, id: ThreadId) {
         if self.profile.uses_ranks() {
             let rank = FIRST_RANK + self.schedule.below(FIRST_RANK);
             self.ranks.insert(id, rank);
         }
-        id
     }
 
     pub fn remove(&mut self, id: ThreadId) {
@@ -499,6 +522,10 @@ mod tests {
         for _ in 0..4 {
             world.spawn();
         }
+        go_on(&mut world, moves)
+    }
+
+    fn go_on(world: &mut World, moves: &[u8]) -> Vec<(Next, Option<Slice>, Duration)> {
         let mut seen = Vec::new();
         for action in moves {
             let next = world.next(action & 0x80 != 0);
@@ -529,6 +556,19 @@ mod tests {
         #[test]
         fn the_same_seed_decides_the_same(seed: u64, moves: Vec<u8>) {
             prop_assert_eq!(play(seed, &moves), play(seed, &moves));
+        }
+
+        #[test]
+        fn the_same_future_decides_the_same(seed: u64, future: u64, past: Vec<u8>, moves: Vec<u8>) {
+            let live = || {
+                let mut world = queue(seed, 3);
+                go_on(&mut world, &past);
+                let now = world.clock().elapsed();
+                world.branch(future);
+                assert_eq!(world.clock().elapsed(), now);
+                go_on(&mut world, &moves)
+            };
+            prop_assert_eq!(live(), live());
         }
 
         #[test]
@@ -563,6 +603,48 @@ mod tests {
         let moves = [6; 40];
         let first = play(0, &moves);
         assert!((1..20).any(|seed| play(seed, &moves) != first));
+    }
+
+    #[test]
+    fn one_past_has_many_futures() {
+        let future = |future| {
+            let mut world = World::new(7);
+            for _ in 0..4 {
+                world.spawn();
+            }
+            go_on(&mut world, &[6; 40]);
+            world.branch(future);
+            let mut bytes = [0; 8];
+            world.fill_random(&mut bytes);
+            (go_on(&mut world, &[6; 40]), bytes)
+        };
+        let (moves, bytes) = future(0);
+        assert!((1..20).any(|other| future(other).0 != moves));
+        assert!((1..20).all(|other| future(other).1 != bytes));
+    }
+
+    /// Los hilos que ya había tienen que entrar en las prioridades nuevas, vengan de una semilla que las usaba o no.
+    #[test]
+    fn nobody_starves_in_a_future() {
+        for seed in 0..100 {
+            let mut world = World::new(seed / 10);
+            for _ in 0..4 {
+                world.spawn();
+            }
+            world.next(true);
+            world.branch(seed);
+            assert_eq!(
+                world.ranks.len(),
+                if world.profile.uses_ranks() { 4 } else { 0 }
+            );
+            let mut turns = [0; 4];
+            for _ in 0..2000 {
+                if let Next::Run(id, _) = world.next(true) {
+                    turns[id as usize] += 1;
+                }
+            }
+            assert!(turns.iter().all(|turns| *turns > 300), "{seed}: {turns:?}");
+        }
     }
 
     #[test]

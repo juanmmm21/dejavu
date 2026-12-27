@@ -4,7 +4,7 @@ mod seeds;
 
 use clap::{Args, Parser, Subcommand};
 use dj_core::{Outcome, Report};
-use lab::{Lab, LabError, Origin, Parts, Plan, Trial};
+use lab::{Lab, LabError, Moment, Origin, Parts, Plan, Trial};
 use seeds::{Sweep, sweep};
 use std::io::{self, Write};
 use std::ops::Range;
@@ -35,6 +35,8 @@ enum Command {
     Run(RunArgs),
     /// Try many seeds until one makes the program fail
     Hunt(HuntArgs),
+    /// Freeze a seed after some steps, try many futures from there and count how many fail
+    Futures(FuturesArgs),
     /// Run the program twice with each seed and compare every step
     Check(CheckArgs),
     /// Proceso de una máquina: lo lanza el supervisor de mitosis.
@@ -74,6 +76,12 @@ struct MachineArgs {
 struct RunArgs {
     #[arg(long, default_value_t = 0)]
     seed: u64,
+    /// Follow the seed only for this many steps, and --future from there on
+    #[arg(long, value_name = "STEP", requires = "future")]
+    at: Option<u64>,
+    /// One of the futures of that step, as given by `dejavu futures`
+    #[arg(long, value_name = "NUMBER", requires = "at")]
+    future: Option<u64>,
     /// Print what every thread did, on standard error
     #[arg(long)]
     log: bool,
@@ -100,9 +108,14 @@ impl SeedArgs {
     }
 
     fn jobs(&self, seeds: &Range<u64>) -> usize {
-        let needed = usize::try_from(seeds.end - seeds.start).unwrap_or(usize::MAX);
-        self.jobs.min(needed).clamp(1, 64)
+        useful_jobs(self.jobs, seeds)
     }
+}
+
+/// Más máquinas que ejecuciones no sirven de nada.
+fn useful_jobs(wanted: usize, runs: &Range<u64>) -> usize {
+    let needed = usize::try_from(runs.end - runs.start).unwrap_or(usize::MAX);
+    wanted.min(needed).clamp(1, 64)
 }
 
 #[derive(Args)]
@@ -116,6 +129,27 @@ struct HuntArgs {
     /// there is no other limit
     #[arg(long, value_name = "SECONDS")]
     limit: Option<u64>,
+    #[command(flatten)]
+    machine: MachineArgs,
+}
+
+#[derive(Args)]
+struct FuturesArgs {
+    /// Seed that decides what happens up to that step
+    #[arg(long)]
+    seed: u64,
+    /// Steps of that seed to keep: every future shares them
+    #[arg(long, value_name = "STEP")]
+    at: u64,
+    /// How many futures to try
+    #[arg(long, value_name = "COUNT", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
+    futures: u64,
+    /// First future
+    #[arg(long, default_value_t = 0)]
+    from: u64,
+    /// Machines at the same time
+    #[arg(long, default_value_t = default_jobs())]
+    jobs: usize,
     #[command(flatten)]
     machine: MachineArgs,
 }
@@ -138,6 +172,8 @@ struct CheckArgs {
 enum Error {
     #[error(transparent)]
     Lab(#[from] LabError),
+    #[error("seed {seed} ends before step {step}")]
+    EndsBefore { seed: u64, step: u64 },
     #[error("writing the result: {0}")]
     Output(#[from] io::Error),
     #[error("serving a machine: {0}")]
@@ -160,6 +196,7 @@ fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Run(arguments) => run(&arguments),
         Command::Hunt(arguments) => look(&arguments),
+        Command::Futures(arguments) => futures(&arguments),
         Command::Check(arguments) => check(&arguments),
         Command::Machine => machine(),
     };
@@ -225,11 +262,26 @@ fn warn(report: &Report) {
 }
 
 fn run(arguments: &RunArgs) -> Result<u8, Error> {
-    let lab = arguments.machine.lab(1, 0)?;
-    let Trial { report, output } = lab.run(Origin::Start {
-        seed: arguments.seed,
-        log: arguments.log,
-    })?;
+    let (seed, log) = (arguments.seed, arguments.log);
+    let (trial, past) = match arguments.at.zip(arguments.future) {
+        Some((step, future)) => {
+            let lab = arguments.machine.lab(1, 1)?;
+            let moment = freeze(&lab, seed, log, step)?;
+            let origin = Origin::Moment {
+                moment: &moment,
+                future: Some(future),
+            };
+            (
+                lab.run(origin)?,
+                format!(", future {future} of step {step}"),
+            )
+        }
+        None => {
+            let lab = arguments.machine.lab(1, 0)?;
+            (lab.run(Origin::Start { seed, log })?, String::new())
+        }
+    };
+    let Trial { report, output } = trial;
     io::stdout().write_all(&output)?;
     let mut errors = io::stderr().lock();
     for line in &report.log {
@@ -237,12 +289,27 @@ fn run(arguments: &RunArgs) -> Result<u8, Error> {
     }
     writeln!(
         errors,
-        "dejavu: seed {}: {} ({} steps, {} threads, fingerprint {:016x})",
-        arguments.seed, report.outcome, report.steps, report.threads, report.fingerprint
+        "dejavu: seed {seed}{past}: {} ({} steps, {} threads, fingerprint {:016x})",
+        report.outcome, report.steps, report.threads, report.fingerprint
     )?;
     drop(errors);
     warn(&report);
     Ok(exit_code(report.outcome))
+}
+
+fn freeze(lab: &Lab, seed: u64, log: bool, step: u64) -> Result<Moment, Error> {
+    lab.freeze_at(seed, log, step)?
+        .ok_or(Error::EndsBefore { seed, step })
+}
+
+/// Lo que pasa desde ahí, si es un fallo. Los fallos no se dan con dudas; lo que acaba bien no se mira más.
+fn failure(lab: &Lab, origin: Origin<'_>) -> Result<Option<Trial>, LabError> {
+    let trial = lab.try_once(origin)?;
+    if trial.report.outcome.is_success() {
+        return Ok(None);
+    }
+    let trial = lab.settle(origin, trial)?;
+    Ok((!trial.report.outcome.is_success()).then_some(trial))
 }
 
 fn look(arguments: &HuntArgs) -> Result<u8, Error> {
@@ -262,20 +329,14 @@ fn look(arguments: &HuntArgs) -> Result<u8, Error> {
         tried,
         found: failures,
     } = sweep(seeds, jobs, arguments.all, deadline, |seed| {
-        let origin = Origin::Start { seed, log: false };
-        let trial = match lab.try_once(origin) {
+        match failure(&lab, Origin::Start { seed, log: false }) {
             // Con el tiempo contado, una semilla lenta no puede echar a perder las demás.
             Err(LabError::TooSlow(_)) if deadline.is_some() => {
                 unfinished.fetch_add(1, Ordering::Relaxed);
-                return Ok(None);
+                Ok(None)
             }
-            trial => trial?,
-        };
-        if trial.report.outcome.is_success() {
-            return Ok(None);
+            result => result,
         }
-        let trial = lab.settle(origin, trial)?;
-        Ok((!trial.report.outcome.is_success()).then_some(trial))
     })?;
     let spent = start.elapsed().saturating_sub(ready).as_secs_f64();
     eprintln!(
@@ -315,6 +376,88 @@ fn look(arguments: &HuntArgs) -> Result<u8, Error> {
     Ok(FOUND)
 }
 
+fn futures(arguments: &FuturesArgs) -> Result<u8, Error> {
+    let (seed, step) = (arguments.seed, arguments.at);
+    let futures = arguments.from..arguments.from.saturating_add(arguments.futures);
+    let jobs = useful_jobs(arguments.jobs, &futures);
+    let lab = arguments.machine.lab(jobs, 1)?;
+    let moment = freeze(&lab, seed, false, step)?;
+    let start = Instant::now();
+    let unfinished = AtomicU64::new(0);
+    let Sweep { tried, found } = sweep(futures, jobs, true, None, |future| {
+        let origin = Origin::Moment {
+            moment: &moment,
+            future: Some(future),
+        };
+        match failure(&lab, origin) {
+            Err(LabError::TooSlow(_)) => {
+                unfinished.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            }
+            // Lo que escribió cada uno no se guarda: pueden ser miles.
+            result => Ok(result?.map(|trial| (trial.report.outcome, trial.report.fingerprint))),
+        }
+    })?;
+    let spent = start.elapsed().as_secs_f64();
+    eprintln!(
+        "dejavu: {tried} futures in {spent:.1} s ({:.0} per second)",
+        tried as f64 / spent.max(0.001)
+    );
+    let unfinished = unfinished.into_inner();
+    if unfinished > 0 {
+        eprintln!("dejavu: {unfinished} of them did not finish in time and are not counted");
+    }
+    let finished = tried - unfinished;
+    if finished == 0 {
+        return Err(LabError::TooSlow(seed).into());
+    }
+    let Some((future, (outcome, fingerprint))) = found.first().copied() else {
+        println!("none of the {finished} futures from step {step} of seed {seed} fails");
+        return Ok(0);
+    };
+    // Se comprueba desde el principio, congelando otra vez, porque así es como se va a repetir.
+    drop(moment);
+    let moment = freeze(&lab, seed, false, step)?;
+    let again = lab.run(Origin::Moment {
+        moment: &moment,
+        future: Some(future),
+    })?;
+    io::stdout().write_all(&again.output)?;
+    println!(
+        "{} of {finished} futures from step {step} of seed {seed} fail",
+        found.len()
+    );
+    for (outcome, count) in tally(found.iter().map(|(_, (outcome, _))| *outcome)) {
+        println!("  {count}: {outcome}");
+    }
+    println!("future {future} makes it fail: {outcome}");
+    if again.report.fingerprint == fingerprint {
+        println!(
+            "replayed with --seed {seed} --at {step} --future {future}, and it failed again step by step"
+        );
+    } else {
+        println!(
+            "WARNING: replaying it did not give the same run ({})",
+            again.report.outcome
+        );
+    }
+    warn(&again.report);
+    Ok(FOUND)
+}
+
+/// Cuántas veces sale cada final, del más corriente al más raro.
+fn tally(outcomes: impl Iterator<Item = Outcome>) -> Vec<(Outcome, usize)> {
+    let mut counts: Vec<(Outcome, usize)> = Vec::new();
+    for outcome in outcomes {
+        match counts.iter_mut().find(|(other, _)| *other == outcome) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((outcome, 1)),
+        }
+    }
+    counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    counts
+}
+
 fn check(arguments: &CheckArgs) -> Result<u8, Error> {
     let seeds = arguments.range.seeds(1);
     let jobs = arguments.range.jobs(&seeds);
@@ -328,7 +471,10 @@ fn check(arguments: &CheckArgs) -> Result<u8, Error> {
             Some(step) => lab.freeze_at(seed, true, step)?,
             None => None,
         };
-        let again = moment.as_ref().map_or(start, Origin::Moment);
+        let again = moment.as_ref().map_or(start, |moment| Origin::Moment {
+            moment,
+            future: None,
+        });
         let (one, other) = (lab.try_once(start)?, lab.try_once(again)?);
         if arguments.at.is_some() && moment.is_none() {
             ended.fetch_add(1, Ordering::Relaxed);
@@ -383,5 +529,17 @@ fn difference(one: &Trial, other: &Trial, context: usize) -> String {
             "the runs part after the first {} steps, the ones that are kept",
             one.report.log.len()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endings_are_counted_from_the_most_common() {
+        let endings = [Outcome::Deadlock, Outcome::Exited(1), Outcome::Exited(1)];
+        let expected = [(Outcome::Exited(1), 2), (Outcome::Deadlock, 1)];
+        assert_eq!(tally(endings.into_iter()), expected);
     }
 }

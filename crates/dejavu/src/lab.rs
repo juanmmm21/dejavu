@@ -133,15 +133,19 @@ pub struct Moment {
 pub enum Origin<'a> {
     /// Desde el principio, con esta semilla.
     Start { seed: u64, log: bool },
-    /// Con su misma semilla. El resultado cuenta la ejecución entera.
-    Moment(&'a Moment),
+    /// Con su misma semilla o, si se da un `future`, con lo que decida ese desde ahí. El resultado cuenta la
+    /// ejecución entera.
+    Moment {
+        moment: &'a Moment,
+        future: Option<u64>,
+    },
 }
 
 impl Origin<'_> {
     fn seed(self) -> u64 {
         match self {
             Self::Start { seed, .. } => seed,
-            Self::Moment(moment) => moment.seed,
+            Self::Moment { moment, .. } => moment.seed,
         }
     }
 }
@@ -278,7 +282,10 @@ impl Lab {
                 };
                 (&self.template, Request::Run(settings))
             }
-            Origin::Moment(moment) => (&moment.template, Request::GoOn(Order { margin })),
+            Origin::Moment { moment, future } => {
+                let order = Order { margin, future };
+                (&moment.template, Request::GoOn(order))
+            }
         };
         let failed = |reason: String| LabError::Tracer { seed, reason };
         let arguments = tracer(&request).map_err(|error| failed(error.to_string()))?;

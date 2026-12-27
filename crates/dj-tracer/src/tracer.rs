@@ -248,6 +248,9 @@ impl<'a> Tracer<'a> {
     pub fn wake_up(&mut self, order: Order) -> Result<()> {
         // mitosis pone en hora a cada clon, y con esa hora las fechas de los ficheros no dirían nada.
         dj_sys::set_kernel_clock(self.file_times.current()).doing("dating files")?;
+        if let Some(future) = order.future {
+            self.world.branch(future);
+        }
         self.runner
             .start_over(order.margin)
             .doing("watching the processor")

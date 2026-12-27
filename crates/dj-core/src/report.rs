@@ -78,6 +78,8 @@ pub enum Request {
 pub struct Order {
     /// Como en [`Settings`].
     pub margin: u64,
+    /// La semilla que decide desde aquí. Sin ella sigue la de siempre, como si no se hubiera parado.
+    pub future: Option<u64>,
 }
 
 /// Una ejecución: qué programa y con qué semilla.
@@ -107,6 +109,7 @@ impl Settings {
     pub fn first_order(&self) -> Order {
         Order {
             margin: self.margin,
+            future: None,
         }
     }
 }
