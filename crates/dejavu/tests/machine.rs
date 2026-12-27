@@ -292,3 +292,58 @@ fn a_seed_that_ends_before_the_step_has_no_futures() {
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(said.contains("seed 0 ends before step 100000"), "{said}");
 }
+
+/// Lo que se cuenta entre una línea que contiene `start` y la siguiente en blanco.
+fn paragraph(said: &str, start: &str) -> String {
+    let lines = said.lines().skip_while(|line| !line.contains(start));
+    let lines: Vec<_> = lines.take_while(|line| !line.is_empty()).collect();
+    assert!(!lines.is_empty(), "no {start:?} in {said}");
+    lines.join("\n")
+}
+
+/// Uno leyó el saldo y aún no lo ha escrito, y el otro ingresa entre medias.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_lost_deposit_is_explained_with_its_lines() {
+    let seed = hunt("bank", "3000", "exited with code 1");
+    let options = ["--seed", &seed, "--futures", "100"];
+    let output = dejavu("explain", &options, "bank");
+    let said = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{said}");
+    assert!(!said.contains("WARNING"), "{said}");
+    let source = "crates/dj-samples/src/main.rs:";
+    let store = "`balance.store(before + 1, Ordering::SeqCst);`";
+    let before = paragraph(&said, "after step ");
+    assert!(before.contains(source), "{said}");
+    assert!(before.contains(store), "{said}");
+    let doomed = paragraph(&said, "dooms it");
+    assert!(doomed.contains(store), "{said}");
+    paragraph(&said, "does this instead, and ends well");
+}
+
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn a_deadlock_is_explained_with_who_waits_where() {
+    let seed = hunt("philosophers", "5000", "deadlock");
+    let options = ["--seed", &seed, "--futures", "40"];
+    let output = dejavu("explain", &options, "philosophers");
+    let said = text(&output);
+    let ending = paragraph(&said, "in the end, deadlock");
+    assert_eq!(ending.matches("waiting in futex").count(), 3, "{said}");
+    let second = "`let mut right = forks[second].lock()`";
+    assert_eq!(ending.matches(second).count(), 2, "{said}");
+}
+
+/// Seguir un turno instrucción a instrucción no puede cambiar dónde se corta.
+#[test]
+#[ignore = "needs /dev/kvm"]
+fn looking_closely_changes_nothing() {
+    let seed = hunt("early-timeout", "300", "exited with code 1");
+    for step in ["0", "60", "150"] {
+        let options = ["--seed", &seed, "--at", step, "--future", "0"];
+        let output = dejavu("explain", &options, "early-timeout");
+        let said = text(&output);
+        assert_eq!(output.status.code(), Some(1), "step {step}: {said}");
+        assert!(!said.contains("WARNING"), "step {step}: {said}");
+    }
+}
