@@ -104,7 +104,7 @@ Useful options: `--with PATH` copies a file or directory, `-e NAME=value` sets a
 
 To go on hunting for a while, `--limit SECONDS` tries as many seeds as fit in that time and skips the ones that are too slow.
 
-`hunt` and `futures` exit with 0 if nothing failed, 1 if it found one and 125 if dejavu itself could not do its work.
+`hunt` and `futures` exit with 0 if nothing failed, 1 if something did and 125 if dejavu itself could not do its work.
 
 ### Patrols
 
