@@ -85,37 +85,92 @@ if [[ ${#suites[@]} -eq 0 ]]; then
     exit 125
 fi
 
+# Las pruebas sueltas de un ejecutable, sin las que no se lanzan nunca.
+tests_of() {
+    local ignored
+    ignored=$("$1" --list --ignored 2>/dev/null | sed -n 's/: test$//p')
+    "$1" --list 2>/dev/null | sed -n 's/: test$//p' | grep -vxF -- "$ignored" || true
+}
+
+# Si ya se vio que no acaba en tantos segundos, o en algo menos: lo que le toca varía un poco cada vez.
+# Con otro ejecutable u otro dejavu hay que volver a mirarlo.
+identity() { echo "$1 $(stat -c %Y "$(command -v dejavu)")"; }
+is_slow() {
+    local waited before
+    [[ -f $state/$1.slow ]] || return 1
+    read -r waited before <"$state/$1.slow"
+    [[ $before == "$(identity "$2")" && $((waited * 3 / 2)) -ge $3 ]]
+}
+
+# Lo que se caza: un ejecutable entero, o una sola de sus pruebas si junto no acaba. Entero es mejor cuando cabe,
+# porque hay fallos que solo salen con unas pruebas estorbando a otras.
+queue=()
+# Pone en la cola las pruebas de uno que no cabe entero. Falla si no hay nada que partir.
+split_up() {
+    local -a tests
+    local test seen
+    # Primero las que menos semillas llevan: si no hay tiempo para todas, la próxima vez les toca a las demás.
+    mapfile -t tests < <(tests_of "$1" | while read -r test; do
+        seen="$state/${labels[$1]}.$test"
+        printf '%s\t%s\n' "$([[ -s $seen ]] && cat "$seen" || echo 0)" "$test"
+    done | sort -s -n -k1,1 | cut -f2)
+    [[ ${#tests[@]} -gt 1 ]] || return 1
+    for test in "${tests[@]}"; do
+        queue+=("$1"$'\t'"$test")
+    done
+}
+share=$((minutes * 60 / ${#suites[@]}))
+patience=$((share < 45 ? share : 45))
+for suite in "${suites[@]}"; do
+    # Los que ya se sabe que no caben se parten antes de repartir el tiempo.
+    if ! is_slow "${labels[$suite]}" "$suite" "$patience" || ! split_up "$suite"; then
+        queue+=("$suite"$'\t')
+    fi
+done
+
 commit=$(git rev-parse --short HEAD 2>/dev/null || echo "no commit")
 end=$((SECONDS + minutes * 60))
-left=${#suites[@]}
+late=0
 broken=0
 judged=0
-echo "patrol of $name ($commit): $left test programs, $minutes min"
-for suite in "${suites[@]}"; do
+echo "patrol of $name ($commit): ${#suites[@]} test programs, $minutes min"
+# La cola crece mientras se recorre.
+for ((turn = 0; turn < ${#queue[@]}; turn++)); do
+    IFS=$'\t' read -r suite test <<<"${queue[turn]}"
     # Lo que le sobra a una se reparte entre las que quedan.
-    share=$(((end - SECONDS) / left))
-    left=$((left - 1))
+    share=$(((end - SECONDS) / (${#queue[@]} - turn)))
+    # De las sueltas puede haber cientos, y con unos segundos cada una la ronda no acabaría nunca.
+    if [[ -n $test && $SECONDS -ge $end ]]; then
+        late=$((late + 1))
+        continue
+    fi
     share=$((share > 5 ? share : 5))
-    label=${labels[$suite]}
+    patience=$((share < 45 ? share : 45))
+    crate=${labels[$suite]}
+    label=$crate${test:+.$test}
     next="$state/$label"
     from=0
     if [[ -s $next ]]; then
         from=$(<"$next")
     fi
-    # Mismo ejecutable y mismo dejavu: si ya se vio que no acaba, no acabará hoy.
-    same="$suite $(stat -c %Y "$(command -v dejavu)")"
-    if [[ -f $next.slow && $(<"$next.slow") == "$same" ]]; then
-        echo "skipped  $label: too slow the last time, and nothing has changed"
+    if is_slow "$label" "$suite" "$patience"; then
+        if [[ -n $test ]] || ! split_up "$suite"; then
+            echo "skipped  $label: too slow the last time, and nothing has changed"
+        fi
         continue
     fi
-    options=(--memory 512 --timeout "$((share < 45 ? share : 45))" "${with[@]}")
-    if [[ $label == *.test.* ]]; then
+    only=()
+    if [[ -n $test ]]; then
+        only=(--exact "$test")
+    fi
+    options=(--memory 512 --timeout "$patience" "${with[@]}")
+    if [[ $crate == *.test.* ]]; then
         while read -r program; do
             [[ -z $program ]] || options+=(--with "$program")
-        done <<<"${programs[${label%%.*}]:-}"
+        done <<<"${programs[${crate%%.*}]:-}"
     fi
     status=0
-    nice dejavu hunt --from "$from" --limit "$share" --jobs "$jobs" "${options[@]}" -- "$suite" \
+    nice dejavu hunt --from "$from" --limit "$share" --jobs "$jobs" "${options[@]}" -- "$suite" "${only[@]}" \
         >"$scratch/out" 2>"$scratch/err" || status=$?
     tried=$(sed -nE 's/^dejavu: ([0-9]+) seeds in .*/\1/p' "$scratch/err")
     if [[ -n $tried ]]; then
@@ -130,7 +185,11 @@ for suite in "${suites[@]}"; do
     seed=$(sed -nE 's/^seed ([0-9]+) makes it fail: .*/\1/p' "$scratch/out")
     if [[ $status -ne 1 || -z $seed ]]; then
         if grep -q "did not finish in time" "$scratch/err"; then
-            echo "$same" >"$next.slow"
+            echo "$patience $(identity "$suite")" >"$next.slow"
+            if [[ -z $test ]] && split_up "$suite"; then
+                echo "split    $label: too slow as a whole, so its tests go one by one"
+                continue
+            fi
         fi
         echo "skipped  $label: $(tail -n 1 "$scratch/err")"
         continue
@@ -146,7 +205,7 @@ for suite in "${suites[@]}"; do
     # Si fallan también las de al lado no es cuestión de suerte: a la máquina le falta algo.
     always=1
     for other in 1 2 3; do
-        if dejavu run --seed $((seed + other)) "${options[@]}" -- "$suite" >/dev/null 2>&1; then
+        if dejavu run --seed $((seed + other)) "${options[@]}" -- "$suite" "${only[@]}" >/dev/null 2>&1; then
             always=0
             break
         fi
@@ -162,10 +221,13 @@ for suite in "${suites[@]}"; do
     tail -n 40 "$scratch/out"
     # Con esto se repite mientras no se vuelva a compilar.
     printf 'repeat it with: dejavu run --seed %s' "$seed"
-    printf ' %q' "${options[@]}" -- "$suite"
+    printf ' %q' "${options[@]}" -- "$suite" "${only[@]}"
     printf '\n'
 done
-echo "$name: $broken failing, $judged judged of ${#suites[@]}"
+if [[ $late -gt 0 ]]; then
+    echo "no time left for $late tests: give the patrol more minutes"
+fi
+echo "$name: $broken failing, $judged judged"
 if [[ $broken -gt 0 ]]; then
     exit 1
 fi
